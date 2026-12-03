@@ -1,5 +1,7 @@
 {
   "listen": ":443",
+  "domain": "vpn.example.com",
+  "email": "admin@example.com",
   "cert": "/etc/newvpn/fullchain.pem",
   "key": "/etc/newvpn/privkey.pem",
   "password": "replace-with-long-random-secret",

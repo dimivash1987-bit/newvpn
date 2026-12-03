@@ -1,7 +1,6 @@
 package main
 
 import (
-	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -10,57 +9,41 @@ import (
 	"newvpn/internal/cli"
 	"newvpn/internal/client"
 	"newvpn/internal/config"
-	"newvpn/internal/httpproxy"
-	"newvpn/internal/socks"
 	"newvpn/internal/version"
 )
 
 func main() {
 	log.SetFlags(log.LstdFlags)
-	if len(os.Args) > 1 {
-		switch os.Args[1] {
+	args := os.Args[1:]
+	if len(args) > 0 {
+		switch args[0] {
 		case "version", "-version", "--version":
 			fmt.Println(version.Version)
 			return
 		}
 	}
 	fs := flag.NewFlagSet("newvpn-client", flag.ExitOnError)
-	cfgPath := fs.String("config", "", "путь к client.json")
-	_ = fs.Parse(os.Args[1:])
-	if *cfgPath == "" {
-		log.Fatal("укажите -config")
+	fs.SetOutput(os.Stderr)
+	cfgPath := fs.String("config", "", "файл настроек")
+	runNow := fs.Bool("run", false, "сразу подключиться без меню и окна")
+	if err := fs.Parse(args); err != nil {
+		os.Exit(2)
 	}
-	cfg, err := config.LoadClient(*cfgPath)
-	if err != nil {
-		log.Fatal(err)
+	path := *cfgPath
+	if path == "" {
+		path = config.DefaultClientPath()
 	}
-	d, err := client.New(cfg)
-	if err != nil {
-		log.Fatal(err)
-	}
-	ctx, stop := cli.NotifyContext()
-	defer stop()
-
-	if cfg.Tun != nil && cfg.Tun.Enabled {
-		if err := client.StartTUN(ctx, d, cfg); err != nil {
-			log.Fatal(err)
-		}
-	}
-	if cfg.SOCKS == "" && cfg.HTTP == "" {
-		log.Fatal(errors.New("не задан ни socks, ни http, ни tun"))
-	}
-	errCh := make(chan error, 2)
-	if cfg.SOCKS != "" {
-		go func() { errCh <- socks.Serve(ctx, cfg.SOCKS, d.DialContext, d) }()
-	}
-	if cfg.HTTP != "" {
-		go func() { errCh <- httpproxy.Serve(ctx, cfg.HTTP, d.DialContext) }()
-	}
-	select {
-	case <-ctx.Done():
-	case err := <-errCh:
+	if *runNow {
+		cfg, err := config.LoadClient(path)
 		if err != nil {
 			log.Fatal(err)
 		}
+		ctx, stop := cli.NotifyContext()
+		defer stop()
+		if err := client.Run(ctx, cfg); err != nil {
+			log.Fatal(err)
+		}
+		return
 	}
+	startInteractive(path)
 }

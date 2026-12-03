@@ -28,21 +28,25 @@ make build
 - сервер: Linux amd64 и arm64
 - клиент: Linux amd64 и arm64, macOS amd64 и arm64, Windows amd64 и arm64
 
-Windows-клиент поднимает локальные SOCKS5 и HTTP. Полный TUN там не включается. На macOS и Linux TUN есть и требует права администратора.
+Клиент macOS и Windows открывает окно настроек. Клиент Linux открывает меню в терминале. Полный TUN на Windows не включается. На macOS и Linux он есть и требует права администратора. Окно macOS собирается с CGO, остальные файлы — без него.
 
 ## Сервер
 
+Без флага `-config` программа открывает меню: адрес, пароль, каталог сайта, домен, почта, пути к сертификату и ключу, TUN, сохранение и запуск.
+
 ```bash
-sudo mkdir -p /etc/newvpn /var/lib/newvpn/www
-sudo cp dist/newvpn-server-linux-amd64 /usr/local/bin/newvpn-server
-sudo cp configs/server.example.json /etc/newvpn/server.json
+sudo ./newvpn-server
 ```
 
-Положите `fullchain.pem` и `privkey.pem` своего домена, замените пароль в `/etc/newvpn/server.json` и поправьте пути. Пример unit-файла: `deploy/newvpn-server.service`.
+Пункт «Получить сертификат Let's Encrypt» выпускает сертификат домена. Домен уже должен указывать на этот сервер, порт 80 должен быть свободен, а команда запущена от администратора. Файлы `fullchain.pem` и `privkey.pem` записываются рядом с конфигом. Тестовый пункт использует учебный сервер Let's Encrypt: такой сертификат браузер не примет.
+
+Служба systemd по-прежнему запускается без меню:
 
 ```bash
 sudo systemctl enable --now newvpn-server
 ```
+
+В unit-файле `deploy/newvpn-server.service` указан `newvpn-server -config /etc/newvpn/server.json`.
 
 Кто открывает сайт в браузере, видит статическую страницу. Свои файлы можно положить в каталог и указать его в `site_dir`.
 
@@ -62,15 +66,23 @@ sudo systemctl enable --now newvpn-server
 
 ## Клиент
 
-Скопируйте `configs/client.example.json`, укажите `server` (`домен:443`), тот же `sni`, тот же пароль.
+На macOS и Windows запустите файл без аргументов: откроется окно. В нём те же поля, что в `client.json`: сервер, SNI, пароль, отпечаток, закрепление ключа, свой CA, SOCKS, HTTP и TUN. Кнопки сохраняют файл и подключают клиент. Настройки лежат в каталоге конфигурации пользователя, в `newvpn/client.json`. Свой путь: `-config путь`.
 
-Если сертификат выпущен обычным центром, оставьте `pin` пустым: клиент проверит его системным хранилищем. Для самоподписанного сертификата укажите SHA-256 открытого ключа в `pin`. `insecure: true` отключает проверку и нужен только на локальной машине.
-
-Отпечаток ClientHello по умолчанию — Safari, это естественно для Mac. Ещё доступны `chrome`, `firefox`, `ios`, `edge`.
+На Linux то же самое сделано меню в терминале:
 
 ```bash
-./newvpn-client-darwin-arm64 -config client.json
+./newvpn-client-linux-amd64
 ```
+
+Немедленный запуск без окна и меню, для скрипта:
+
+```bash
+./newvpn-client -run -config client.json
+```
+
+Если сертификат выпущен обычным центром, оставьте закрепление ключа пустым: клиент проверит его системным хранилищем. Для самоподписанного сертификата укажите SHA-256 открытого ключа. «Не проверять сертификат» нужно только на локальной машине.
+
+Отпечаток ClientHello по умолчанию — Safari. Ещё доступны `chrome`, `firefox`, `ios`, `edge`.
 
 После запуска:
 
