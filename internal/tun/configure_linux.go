@@ -66,6 +66,13 @@ func EnableNAT(ifname, cidr string) (func(), error) {
 	return cleanup, nil
 }
 
+func SetupClient(ifname, localCIDR, peer string, mtu int, serverIPs []net.IP) (func(), error) {
+	if err := ConfigureClient(ifname, localCIDR, peer, mtu); err != nil {
+		return nil, err
+	}
+	return InstallClientRoutes(ifname, serverIPs)
+}
+
 func ConfigureClient(ifname, localCIDR, peer string, mtu int) error {
 	if err := requireRoot(); err != nil {
 		return err

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"net"
+	"os"
 	"runtime"
 
 	"newvpn/internal/config"
@@ -24,10 +25,6 @@ func StartTUN(ctx context.Context, d *Dialer, cfg config.Client) error {
 	if err != nil {
 		return err
 	}
-	if err := tun.ConfigureClient(dev.Name(), cfg.Tun.Address, cfg.Tun.Peer, cfg.Tun.MTU); err != nil {
-		_ = dev.Close()
-		return err
-	}
 	host, _, err := net.SplitHostPort(cfg.Server)
 	if err != nil {
 		_ = dev.Close()
@@ -38,7 +35,10 @@ func StartTUN(ctx context.Context, d *Dialer, cfg config.Client) error {
 		_ = dev.Close()
 		return err
 	}
-	cleanup, err := tun.InstallClientRoutes(dev.Name(), ips)
+	if runtime.GOOS == "darwin" && os.Geteuid() != 0 {
+		d.emit(false, "Запрос прав администратора…")
+	}
+	cleanup, err := tun.SetupClient(dev.Name(), cfg.Tun.Address, cfg.Tun.Peer, cfg.Tun.MTU, ips)
 	if err != nil {
 		_ = dev.Close()
 		return err

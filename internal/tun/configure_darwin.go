@@ -21,62 +21,86 @@ func EnableNAT(string, string) (func(), error) {
 }
 
 func ConfigureClient(ifname, localCIDR, peer string, mtu int) error {
-	if err := requireRoot(); err != nil {
-		return err
-	}
-	local, err := hostIP(localCIDR)
+	cmd, err := ifconfigCmd(ifname, localCIDR, peer, mtu)
 	if err != nil {
 		return err
+	}
+	return runAll([][]string{cmd}, promptTunOn, true)
+}
+
+func InstallClientRoutes(ifname string, serverIPs []net.IP) (func(), error) {
+	add, del, err := routeCmds(ifname, serverIPs)
+	if err != nil {
+		return nil, err
+	}
+	if err := runAll(add, promptTunOn, true); err != nil {
+		return nil, err
+	}
+	return func() { _ = runAll(del, promptTunOff, false) }, nil
+}
+
+// SetupClient назначает адрес и маршруты одним запросом прав.
+// Если процесс уже запущен администратором, диалог не показывается.
+func SetupClient(ifname, localCIDR, peer string, mtu int, serverIPs []net.IP) (func(), error) {
+	cmd, err := ifconfigCmd(ifname, localCIDR, peer, mtu)
+	if err != nil {
+		return nil, err
+	}
+	add, del, err := routeCmds(ifname, serverIPs)
+	if err != nil {
+		return nil, err
+	}
+	cmds := append([][]string{cmd}, add...)
+	if err := runAll(cmds, promptTunOn, true); err != nil {
+		return nil, err
+	}
+	return func() { _ = runAll(del, promptTunOff, false) }, nil
+}
+
+const (
+	promptTunOn  = "newvpn запрашивает пароль администратора, чтобы включить TUN"
+	promptTunOff = "newvpn запрашивает пароль администратора, чтобы выключить TUN"
+)
+
+func ifconfigCmd(ifname, localCIDR, peer string, mtu int) ([]string, error) {
+	local, err := hostIP(localCIDR)
+	if err != nil {
+		return nil, err
 	}
 	peerIP, err := hostIP(peer)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if mtu <= 0 {
 		mtu = 1280
 	}
-	return run("ifconfig", ifname, "inet", local, peerIP, "mtu", strconv.Itoa(mtu), "up")
+	return []string{"ifconfig", ifname, "inet", local, peerIP, "mtu", strconv.Itoa(mtu), "up"}, nil
 }
 
-func InstallClientRoutes(ifname string, serverIPs []net.IP) (func(), error) {
-	if err := requireRoot(); err != nil {
-		return nil, err
-	}
+func routeCmds(ifname string, serverIPs []net.IP) (add, del [][]string, err error) {
 	gw, err := darwinGateway()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var added [][]string
-	add := func(args ...string) error {
-		if err := run(append([]string{"route", "add"}, args...)...); err != nil {
-			return err
-		}
-		added = append(added, args)
-		return nil
-	}
+	var specs [][]string
 	for _, ip := range serverIPs {
 		if ip.To4() == nil {
 			continue
 		}
-		if err := add("-host", ip.String(), gw); err != nil {
-			cleanup(added)
-			return nil, err
-		}
+		specs = append(specs, []string{"-host", ip.String(), gw})
 	}
-	for _, pair := range [][2]string{{"0.0.0.0", "128.0.0.0"}, {"128.0.0.0", "128.0.0.0"}} {
-		if err := add("-net", pair[0], "-netmask", pair[1], "-interface", ifname); err != nil {
-			cleanup(added)
-			return nil, err
-		}
+	specs = append(specs,
+		[]string{"-net", "0.0.0.0", "-netmask", "128.0.0.0", "-interface", ifname},
+		[]string{"-net", "128.0.0.0", "-netmask", "128.0.0.0", "-interface", ifname},
+	)
+	for _, spec := range specs {
+		add = append(add, append([]string{"route", "add"}, spec...))
+		del = append(del, append([]string{"route", "delete"}, spec...))
 	}
-	return func() { cleanup(added) }, nil
-}
-
-func cleanup(added [][]string) {
-	for i := len(added) - 1; i >= 0; i-- {
-		args := append([]string{"route", "delete"}, added[i]...)
-		_ = run(args...)
+	for i, j := 0, len(del)-1; i < j; i, j = i+1, j-1 {
+		del[i], del[j] = del[j], del[i]
 	}
+	return add, del, nil
 }
 
 func darwinGateway() (string, error) {
@@ -93,11 +117,75 @@ func darwinGateway() (string, error) {
 	return "", errors.New("не найден маршрут по умолчанию")
 }
 
-func requireRoot() error {
-	if os.Geteuid() != 0 {
-		return errors.New("для TUN запустите клиент через sudo")
+func runAll(cmds [][]string, prompt string, rollback bool) error {
+	if len(cmds) == 0 {
+		return nil
 	}
-	return nil
+	if os.Geteuid() == 0 {
+		var undo [][]string
+		for _, cmd := range cmds {
+			if err := run(cmd...); err != nil {
+				for i := len(undo) - 1; i >= 0; i-- {
+					_ = run(undo[i]...)
+				}
+				return err
+			}
+			if rollback && len(cmd) >= 2 && cmd[0] == "route" && cmd[1] == "add" {
+				undo = append(undo, append([]string{"route", "delete"}, cmd[2:]...))
+			}
+		}
+		return nil
+	}
+	script := shellScript(cmds, rollback)
+	source := "do shell script " + appleQuote(script) + " with administrator privileges with prompt " + appleQuote(prompt)
+	out, err := exec.Command("osascript", "-e", source).CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	text := strings.TrimSpace(string(out))
+	if strings.Contains(text, "-128") || strings.Contains(strings.ToLower(text), "canceled") || strings.Contains(text, "отмен") {
+		return errors.New("запрос прав администратора отменён")
+	}
+	if text == "" {
+		text = err.Error()
+	}
+	return fmt.Errorf("не удалось настроить TUN: %s", text)
+}
+
+func shellScript(cmds [][]string, rollback bool) string {
+	var b strings.Builder
+	var undo []string
+	for _, cmd := range cmds {
+		line := shellJoin(cmd)
+		if !rollback {
+			fmt.Fprintf(&b, "%s || true\n", line)
+			continue
+		}
+		if len(undo) == 0 {
+			fmt.Fprintf(&b, "%s || exit 1\n", line)
+		} else {
+			fmt.Fprintf(&b, "%s || { %s exit 1; }\n", line, strings.Join(undo, " "))
+		}
+		if len(cmd) >= 2 && cmd[0] == "route" && cmd[1] == "add" {
+			del := shellJoin(append([]string{"route", "delete"}, cmd[2:]...)) + " || true;"
+			undo = append([]string{del}, undo...)
+		}
+	}
+	return b.String()
+}
+
+func shellJoin(args []string) string {
+	quoted := make([]string, len(args))
+	for i, arg := range args {
+		quoted[i] = "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
+	}
+	return strings.Join(quoted, " ")
+}
+
+func appleQuote(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	return `"` + s + `"`
 }
 
 func hostIP(s string) (string, error) {

@@ -261,7 +261,7 @@ func (u *formUI) layout(gtx layout.Context) layout.Dimensions {
 	} else {
 		rows = append(rows,
 			func(gtx layout.Context) layout.Dimensions {
-				return material.CheckBox(u.th, &u.tunOn, "Полный TUN (нужны права администратора)").Layout(gtx)
+				return material.CheckBox(u.th, &u.tunOn, "Полный TUN (система запросит пароль администратора)").Layout(gtx)
 			},
 			u.labeled("Адрес клиента", &u.tunAddr),
 			u.labeled("Адрес сервера в туннеле", &u.tunPeer),
