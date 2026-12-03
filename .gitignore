@@ -1,0 +1,6 @@
+bin/
+dist/
+certs/
+*.pem
+*.exe
+.DS_Store

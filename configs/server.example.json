@@ -1,0 +1,14 @@
+{
+  "listen": ":443",
+  "cert": "/etc/newvpn/fullchain.pem",
+  "key": "/etc/newvpn/privkey.pem",
+  "password": "replace-with-long-random-secret",
+  "site_dir": "",
+  "tun": {
+    "enabled": false,
+    "name": "nvpn0",
+    "address": "10.77.0.1/24",
+    "mtu": 1280,
+    "nat": true
+  }
+}

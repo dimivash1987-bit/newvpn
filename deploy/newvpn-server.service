@@ -1,0 +1,13 @@
+[Unit]
+Description=newvpn server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/newvpn-server -config /etc/newvpn/server.json
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
