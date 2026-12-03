@@ -210,11 +210,12 @@ func (s *Server) claimTun(sess *tunnel.Session) byte {
 		return protocol.StatusTunUnavailable
 	}
 	s.tunMu.Lock()
-	defer s.tunMu.Unlock()
-	if s.tunSess != nil && !s.tunSess.Closed() {
-		return protocol.StatusTunBusy
-	}
+	old := s.tunSess
 	s.tunSess = sess
+	s.tunMu.Unlock()
+	if old != nil && old != sess && !old.Closed() {
+		old.Close()
+	}
 	return protocol.StatusOK
 }
 

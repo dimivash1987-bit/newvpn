@@ -20,6 +20,7 @@ func Run(ctx context.Context, cfg config.Client, status StatusFunc) error {
 	if err != nil {
 		return err
 	}
+	defer d.Close()
 	d.SetStatusFunc(status)
 	tunOn := cfg.Tun != nil && cfg.Tun.Enabled
 	if tunOn {

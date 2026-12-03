@@ -56,6 +56,7 @@ static OSStatus newvpnExecAdminMain(AuthorizationRef auth, const char *path, cha
 import "C"
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"net"
@@ -66,8 +67,6 @@ import (
 	"strings"
 	"sync"
 	"unsafe"
-
-	"golang.org/x/sys/unix"
 )
 
 var utunName = regexp.MustCompile(`^utun[0-9]+$`)
@@ -137,22 +136,6 @@ func OpenElevated(localCIDR, peer string, mtu int, serverIPs []net.IP) (*Device,
 		_ = ln.Close()
 		return nil, nil, err
 	}
-	type got struct {
-		dev *Device
-		err error
-	}
-	ch := make(chan got, 1)
-	go func() {
-		conn, err := ln.Accept()
-		if err != nil {
-			ch <- got{err: err}
-			return
-		}
-		defer conn.Close()
-		dev, err := recvDevice(conn.(*net.UnixConn))
-		ch <- got{dev: dev, err: err}
-	}()
-
 	exe, err := os.Executable()
 	if err != nil {
 		_ = ln.Close()
@@ -160,44 +143,66 @@ func OpenElevated(localCIDR, peer string, mtu int, serverIPs []net.IP) (*Device,
 	}
 	args := []string{"-tun-up", sockPath, local, peerIP, strconv.Itoa(mtu), gw}
 	args = append(args, ips...)
-	out, callErr := execAsAdmin(exe, args)
-	_ = ln.Close()
-	g := <-ch
-	if callErr != nil {
-		if g.dev != nil {
-			_ = g.dev.Close()
-		}
-		return nil, nil, callErr
+	// Помощник остаётся живым и сам читает utun. Дескриптор интерфейса нельзя
+	// отдать обычному процессу: macOS создаёт его только у администратора.
+	type adminResult struct {
+		out string
+		err error
 	}
-	if msg, ok := strings.CutPrefix(strings.TrimSpace(out), "ERR "); ok {
-		if g.dev != nil {
-			_ = g.dev.Close()
-		}
-		return nil, nil, errors.New(msg)
-	}
-	if g.err != nil || g.dev == nil {
-		if g.dev != nil {
-			_ = g.dev.Close()
-		}
-		if g.err != nil {
-			return nil, nil, g.err
-		}
-		return nil, nil, errors.New("интерфейс TUN не получен")
-	}
-	ifname := g.dev.Name()
-	cleanup := func() {
-		down := []string{"-tun-down", ifname, gw}
-		down = append(down, ips...)
-		out, err := execAsAdmin(exe, down)
+	done := make(chan adminResult, 1)
+	go func() {
+		out, err := execAsAdmin(exe, args)
+		done <- adminResult{out, err}
+	}()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "снятие маршрутов TUN: %v\n", err)
 			return
 		}
-		if msg, ok := strings.CutPrefix(strings.TrimSpace(out), "ERR "); ok {
-			fmt.Fprintf(os.Stderr, "снятие маршрутов TUN: %s\n", msg)
-		}
+		accepted <- c
+	}()
+	var conn net.Conn
+	select {
+	case conn = <-accepted:
+	case r := <-done:
+		_ = ln.Close()
+		return nil, nil, adminFailure(r.out, r.err)
 	}
-	return g.dev, cleanup, nil
+	br := bufio.NewReader(conn)
+	line, err := br.ReadString('\n')
+	if err != nil {
+		_ = conn.Close()
+		_ = ln.Close()
+		r := <-done
+		if r.err != nil || strings.TrimSpace(r.out) != "" {
+			return nil, nil, adminFailure(r.out, r.err)
+		}
+		return nil, nil, err
+	}
+	name := strings.TrimSpace(strings.TrimPrefix(line, "OK "))
+	if !strings.HasPrefix(line, "OK ") || !utunName.MatchString(name) {
+		_ = conn.Close()
+		_ = ln.Close()
+		r := <-done
+		return nil, nil, adminFailure(r.out, r.err)
+	}
+	_ = ln.Close()
+	dev := newFramedDevice(name, conn, br)
+	return dev, func() { _ = dev.Close() }, nil
+}
+
+func adminFailure(out string, err error) error {
+	if msg, ok := strings.CutPrefix(strings.TrimSpace(out), "ERR "); ok && msg != "" {
+		return errors.New(msg)
+	}
+	if err != nil {
+		return err
+	}
+	if text := strings.TrimSpace(out); text != "" {
+		return errors.New(text)
+	}
+	return errors.New("не удалось поднять TUN")
 }
 
 func openAsRoot(local, peer string, mtu int, ips []string) (*Device, func(), error) {
@@ -215,7 +220,7 @@ func openAsRoot(local, peer string, mtu int, ips []string) (*Device, func(), err
 	}
 	add, del := routeLists(dev.Name(), gw, ips)
 	for i, cmd := range add {
-		if err := run(cmd...); err != nil {
+		if err := runRoute(cmd); err != nil {
 			for j := i - 1; j >= 0; j-- {
 				_ = run(delCmd(add[j])...)
 			}
@@ -256,9 +261,9 @@ func helperUp(args []string) int {
 		_ = dev.Close()
 		return fail(err.Error())
 	}
-	add, _ := routeLists(dev.Name(), gw, servers)
+	add, del := routeLists(dev.Name(), gw, servers)
 	for i, cmd := range add {
-		if err := run(cmd...); err != nil {
+		if err := runRoute(cmd); err != nil {
 			for j := i - 1; j >= 0; j-- {
 				_ = run(delCmd(add[j])...)
 			}
@@ -268,24 +273,67 @@ func helperUp(args []string) int {
 	}
 	conn, err := net.Dial("unix", sock)
 	if err != nil {
-		for i := len(add) - 1; i >= 0; i-- {
-			_ = run(delCmd(add[i])...)
+		for _, cmd := range del {
+			_ = run(cmd...)
 		}
 		_ = dev.Close()
 		return fail(err.Error())
 	}
-	err = sendFD(conn.(*net.UnixConn), int(dev.f.Fd()), dev.Name())
-	_ = conn.Close()
-	if err != nil {
-		for i := len(add) - 1; i >= 0; i-- {
-			_ = run(delCmd(add[i])...)
+	if _, err := fmt.Fprintf(conn, "OK %s\n", dev.Name()); err != nil {
+		_ = conn.Close()
+		for _, cmd := range del {
+			_ = run(cmd...)
 		}
 		_ = dev.Close()
 		return fail(err.Error())
 	}
+	bridgeTun(dev, conn, func() {
+		for _, cmd := range del {
+			_ = run(cmd...)
+		}
+	})
 	_ = dev.Close()
-	fmt.Fprintln(os.Stdout, "OK")
 	return 0
+}
+
+func bridgeTun(dev *Device, conn net.Conn, onStop func()) {
+	done := make(chan struct{}, 2)
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, err := dev.ReadPacket(buf)
+			if n > 0 {
+				if _, werr := writePacketFrame(conn, buf[:n]); werr != nil {
+					break
+				}
+			}
+			if err != nil {
+				break
+			}
+		}
+		done <- struct{}{}
+	}()
+	go func() {
+		r := bufio.NewReader(conn)
+		for {
+			pkt := make([]byte, 2048)
+			n, err := readPacketFrame(r, pkt)
+			if err != nil {
+				break
+			}
+			if _, err := dev.WritePacket(pkt[:n]); err != nil {
+				break
+			}
+		}
+		done <- struct{}{}
+	}()
+	<-done
+	if onStop != nil {
+		onStop()
+	}
+	_ = conn.Close()
+	_ = dev.Close()
+	<-done
 }
 
 func helperDown(args []string) int {
@@ -308,6 +356,15 @@ func helperDown(args []string) int {
 	return 0
 }
 
+func runRoute(cmd []string) error {
+	err := run(cmd...)
+	if err == nil || !strings.Contains(err.Error(), "File exists") {
+		return err
+	}
+	_ = run(delCmd(cmd)...)
+	return run(cmd...)
+}
+
 func delCmd(add []string) []string {
 	if len(add) >= 2 && add[0] == "route" && add[1] == "add" {
 		return append([]string{"route", "delete"}, add[2:]...)
@@ -323,55 +380,6 @@ func fail(msg string) int {
 func validIPv4(s string) bool {
 	ip := net.ParseIP(s)
 	return ip != nil && ip.To4() != nil
-}
-
-func sendFD(conn *net.UnixConn, fd int, name string) error {
-	file, err := conn.File()
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	return unix.Sendmsg(int(file.Fd()), []byte(name), unix.UnixRights(fd), nil, 0)
-}
-
-func recvDevice(conn *net.UnixConn) (*Device, error) {
-	file, err := conn.File()
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	buf := make([]byte, 64)
-	oob := make([]byte, unix.CmsgSpace(4))
-	n, oobn, _, _, err := unix.Recvmsg(int(file.Fd()), buf, oob, 0)
-	if err != nil {
-		return nil, err
-	}
-	if n == 0 || oobn == 0 {
-		return nil, errors.New("интерфейс TUN не получен")
-	}
-	scms, err := unix.ParseSocketControlMessage(oob[:oobn])
-	if err != nil {
-		return nil, err
-	}
-	fd := -1
-	for _, scm := range scms {
-		scm := scm
-		fds, err := unix.ParseUnixRights(&scm)
-		if err == nil && len(fds) > 0 {
-			fd = fds[0]
-			break
-		}
-	}
-	if fd < 0 {
-		return nil, errors.New("интерфейс TUN не получен")
-	}
-	unix.CloseOnExec(fd)
-	name := string(buf[:n])
-	if !utunName.MatchString(name) {
-		_ = unix.Close(fd)
-		return nil, errors.New("получено неожиданное имя интерфейса")
-	}
-	return &Device{f: os.NewFile(uintptr(fd), name), name: name, hdr: true}, nil
 }
 
 func execAsAdmin(path string, args []string) (string, error) {

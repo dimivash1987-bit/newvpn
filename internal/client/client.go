@@ -79,6 +79,18 @@ func (d *Dialer) SetPacketHandler(fn func([]byte)) {
 	d.mu.Unlock()
 }
 
+// Close обрывает текущую сессию. Повторный вызов ничего не делает.
+func (d *Dialer) Close() {
+	d.mu.Lock()
+	s := d.sess
+	d.sess = nil
+	d.tunOK = false
+	d.mu.Unlock()
+	if s != nil {
+		s.Close()
+	}
+}
+
 // Session возвращает живую сессию, при необходимости устанавливая новую.
 func (d *Dialer) Session(ctx context.Context) (*tunnel.Session, error) {
 	d.mu.Lock()
@@ -163,8 +175,16 @@ func (d *Dialer) handshake(ctx context.Context) (*tunnel.Session, bool, error) {
 	case protocol.StatusOK:
 		tunOK = mode == protocol.ModeTUN
 	case protocol.StatusTunBusy:
+		if mode == protocol.ModeTUN {
+			_ = conn.Close()
+			return nil, false, errors.New("сервер ещё держит предыдущий туннель")
+		}
 		log.Printf("сервер уже отдал TUN другому клиенту, работает только прокси")
 	case protocol.StatusTunUnavailable:
+		if mode == protocol.ModeTUN {
+			_ = conn.Close()
+			return nil, false, errors.New("на сервере не включён пакетный режим")
+		}
 		log.Printf("на сервере не включён TUN, работает только прокси")
 	default:
 		_ = conn.Close()
