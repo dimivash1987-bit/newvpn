@@ -40,7 +40,7 @@ func main() {
 		}
 		ctx, stop := cli.NotifyContext()
 		defer stop()
-		if err := client.Run(ctx, cfg); err != nil {
+		if err := client.Run(ctx, cfg, nil); err != nil {
 			log.Fatal(err)
 		}
 		return

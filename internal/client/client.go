@@ -26,6 +26,7 @@ type Dialer struct {
 	tunOK    bool
 	sinks    map[socks.UDPSink]struct{}
 	onPacket func([]byte)
+	onStatus StatusFunc
 }
 
 type flight struct {
@@ -43,6 +44,25 @@ func New(cfg config.Client) (*Dialer, error) {
 		key:   protocol.Key(cfg.Password),
 		sinks: map[socks.UDPSink]struct{}{},
 	}, nil
+}
+
+// StatusFunc получает итог установки сессии и её обрыв.
+type StatusFunc func(connected bool, message string)
+
+// SetStatusFunc задаёт получателя состояния соединения.
+func (d *Dialer) SetStatusFunc(fn StatusFunc) {
+	d.mu.Lock()
+	d.onStatus = fn
+	d.mu.Unlock()
+}
+
+func (d *Dialer) emit(connected bool, message string) {
+	d.mu.Lock()
+	fn := d.onStatus
+	d.mu.Unlock()
+	if fn != nil {
+		fn(connected, message)
+	}
 }
 
 // TunOK сообщает, выдал ли сервер пакетный режим на текущей сессии.
@@ -92,11 +112,15 @@ func (d *Dialer) Session(ctx context.Context) (*tunnel.Session, error) {
 		go func() {
 			<-sess.Done()
 			d.mu.Lock()
-			if d.sess == sess {
+			current := d.sess == sess
+			if current {
 				d.sess = nil
 				d.tunOK = false
 			}
 			d.mu.Unlock()
+			if current {
+				d.emit(false, "Соединение прервано")
+			}
 		}()
 	}
 	f.sess = sess
@@ -151,6 +175,7 @@ func (d *Dialer) handshake(ctx context.Context) (*tunnel.Session, bool, error) {
 	sess.OnPacket = d.dispatchPacket
 	sess.Start()
 	log.Printf("соединение с %s установлено", d.cfg.Server)
+	d.emit(true, "Подключено к "+d.cfg.Server)
 	return sess, tunOK, nil
 }
 

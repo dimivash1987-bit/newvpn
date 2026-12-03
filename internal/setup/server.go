@@ -10,6 +10,7 @@ import (
 	"newvpn/internal/acme"
 	"newvpn/internal/cli"
 	"newvpn/internal/config"
+	"newvpn/internal/daemon"
 	"newvpn/internal/server"
 )
 
@@ -105,6 +106,10 @@ func (m *serverMenu) loop() {
 		case "12":
 			m.run()
 		case "13":
+			m.background()
+		case "14":
+			m.stopBackground()
+		case "15":
 			if !m.changePath() {
 				return
 			}
@@ -123,7 +128,12 @@ func (m *serverMenu) render() {
 	if m.cfg.Tun != nil && m.cfg.Tun.Enabled {
 		tun = "включён, " + m.cfg.Tun.Address
 	}
-	m.printf("\nnewvpn — сервер\nФайл: %s\n\n", m.path)
+	_, pidPath := daemon.Paths(m.path)
+	bg := "не запущен"
+	if pid, ok := daemon.Status(pidPath); ok {
+		bg = fmt.Sprintf("работает, pid %d", pid)
+	}
+	m.printf("\nnewvpn — сервер\nФайл: %s\nФон: %s\n\n", m.path, bg)
 	m.printf(" 1  Адрес                 %s\n", dash(m.cfg.Listen))
 	m.printf(" 2  Пароль                %s\n", pass)
 	m.printf(" 3  Каталог сайта         %s\n", dash(m.cfg.SiteDir))
@@ -136,7 +146,9 @@ func (m *serverMenu) render() {
 	m.printf("10  Тестовый сертификат Let's Encrypt\n")
 	m.printf("11  Сохранить\n")
 	m.printf("12  Запустить сервер\n")
-	m.printf("13  Другой файл настроек\n")
+	m.printf("13  Запустить в фоне\n")
+	m.printf("14  Остановить фоновый сервер\n")
+	m.printf("15  Другой файл настроек\n")
 	m.printf(" 0  Выход\n")
 }
 
@@ -299,6 +311,37 @@ func (m *serverMenu) run() {
 	if err != nil {
 		m.printf("Сервер остановился: %v\n", err)
 	}
+}
+
+func (m *serverMenu) background() {
+	cfg, err := config.PrepareServer(m.cfg)
+	if err != nil {
+		m.printf("Сервер не запущен: %v\n", err)
+		return
+	}
+	m.cfg = cfg
+	m.save()
+	logPath, pidPath := daemon.Paths(m.path)
+	exe, err := os.Executable()
+	if err != nil {
+		m.printf("Сервер не запущен: %v\n", err)
+		return
+	}
+	pid, err := daemon.Start(exe, []string{"-config", m.path}, logPath, pidPath)
+	if err != nil {
+		m.printf("Сервер не запущен: %v\n", err)
+		return
+	}
+	m.printf("Сервер запущен в фоне, pid %d.\nЖурнал: %s\nОстановить: пункт 14 или newvpn-server -config %s -stop\n", pid, logPath, m.path)
+}
+
+func (m *serverMenu) stopBackground() {
+	_, pidPath := daemon.Paths(m.path)
+	if err := daemon.Stop(pidPath); err != nil {
+		m.printf("%v\n", err)
+		return
+	}
+	m.printf("Фоновому серверу отправлен сигнал остановки.\n")
 }
 
 func (m *serverMenu) changePath() bool {

@@ -9,6 +9,7 @@ import (
 
 	"newvpn/internal/cli"
 	"newvpn/internal/config"
+	"newvpn/internal/daemon"
 	"newvpn/internal/server"
 	"newvpn/internal/setup"
 	"newvpn/internal/tlsutil"
@@ -44,6 +45,8 @@ func main() {
 	fs := flag.NewFlagSet("newvpn-server", flag.ExitOnError)
 	fs.SetOutput(os.Stderr)
 	cfgPath := fs.String("config", "", "путь к server.json; без флага открывается меню")
+	background := fs.Bool("background", false, "запустить сервер в фоне и вернуть оболочку")
+	stop := fs.Bool("stop", false, "остановить фоновый сервер")
 	if err := fs.Parse(args); err != nil {
 		os.Exit(2)
 	}
@@ -51,17 +54,45 @@ func main() {
 		setup.ServerMenu("")
 		return
 	}
+	if *background && *stop {
+		log.Fatal("укажите либо -background, либо -stop")
+	}
+	logPath, pidPath := daemon.Paths(*cfgPath)
+	if *stop {
+		if err := daemon.Stop(pidPath); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("Фоновому серверу отправлен сигнал остановки")
+		return
+	}
+	if *background {
+		exe, err := os.Executable()
+		if err != nil {
+			log.Fatal(err)
+		}
+		pid, err := daemon.Start(exe, []string{"-config", *cfgPath}, logPath, pidPath)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("Сервер запущен в фоне, pid %d\nЖурнал: %s\n", pid, logPath)
+		return
+	}
+	daemon.WriteOwnPID()
 	cfg, err := config.LoadServer(*cfgPath)
 	if err != nil {
+		daemon.ClearOwnPID()
 		log.Fatal(err)
 	}
 	srv, err := server.New(cfg)
 	if err != nil {
+		daemon.ClearOwnPID()
 		log.Fatal(err)
 	}
-	ctx, stop := cli.NotifyContext()
-	defer stop()
-	if err := srv.Run(ctx); err != nil {
+	ctx, stopSignals := cli.NotifyContext()
+	defer stopSignals()
+	err = srv.Run(ctx)
+	daemon.ClearOwnPID()
+	if err != nil {
 		log.Fatal(err)
 	}
 }

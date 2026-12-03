@@ -16,6 +16,7 @@ import (
 
 	"gioui.org/app"
 	"gioui.org/font/gofont"
+	"gioui.org/io/system"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/op/paint"
@@ -28,23 +29,11 @@ import (
 	"newvpn/internal/config"
 )
 
-// Run открывает окно и держит его, пока пользователь его не закроет.
+// Run открывает окно и, на macOS, значок в строке меню.
 func Run(path string) {
 	ui := newUI(path)
-	go func() {
-		w := new(app.Window)
-		w.Option(
-			app.Title("newvpn"),
-			app.Size(unit.Dp(560), unit.Dp(780)),
-			app.MinSize(unit.Dp(440), unit.Dp(560)),
-		)
-		ui.win = w
-		if err := ui.loop(w); err != nil {
-			log.Printf("окно закрыто: %v", err)
-		}
-		ui.disconnect()
-		os.Exit(0)
-	}()
+	bindTray(ui)
+	go ui.openWindow()
 	app.Main()
 }
 
@@ -59,13 +48,17 @@ type formUI struct {
 	insecure, tunOn                         widget.Bool
 	fp                                      int
 	fpBtn, saveBtn, connBtn, discBtn        widget.Clickable
+	installBtn                              widget.Clickable
 
-	mu      sync.Mutex
-	status  string
-	logText string
-	running bool
-	cancel  context.CancelFunc
-	win     *app.Window
+	mu        sync.Mutex
+	status    string
+	logText   string
+	running   bool
+	connected bool
+	opening   bool
+	trayOn    bool
+	cancel    context.CancelFunc
+	win       *app.Window
 }
 
 func newUI(path string) *formUI {
@@ -129,11 +122,55 @@ func (u *formUI) Write(p []byte) (int, error) {
 	if len(u.logText) > 12000 {
 		u.logText = u.logText[len(u.logText)-12000:]
 	}
+	win := u.win
 	u.mu.Unlock()
-	if u.win != nil {
-		u.win.Invalidate()
+	if win != nil {
+		win.Invalidate()
 	}
 	return len(p), nil
+}
+
+func (u *formUI) openWindow() {
+	u.mu.Lock()
+	if u.win != nil {
+		w := u.win
+		u.mu.Unlock()
+		setAppAccessory(false)
+		w.Perform(system.ActionRaise)
+		return
+	}
+	if u.opening {
+		u.mu.Unlock()
+		return
+	}
+	u.opening = true
+	u.mu.Unlock()
+
+	setAppAccessory(false)
+	w := new(app.Window)
+	w.Option(
+		app.Title("newvpn"),
+		app.Size(unit.Dp(560), unit.Dp(780)),
+		app.MinSize(unit.Dp(440), unit.Dp(560)),
+	)
+	u.mu.Lock()
+	u.win = w
+	u.opening = false
+	u.mu.Unlock()
+
+	err := u.loop(w)
+	u.mu.Lock()
+	u.win = nil
+	u.mu.Unlock()
+	if runtime.GOOS == "darwin" {
+		setAppAccessory(true)
+		return
+	}
+	if err != nil {
+		log.Printf("окно закрыто: %v", err)
+	}
+	u.disconnect()
+	os.Exit(0)
 }
 
 func (u *formUI) loop(w *app.Window) error {
@@ -143,6 +180,10 @@ func (u *formUI) loop(w *app.Window) error {
 		case app.DestroyEvent:
 			return e.Err
 		case app.FrameEvent:
+			if !u.trayOn {
+				u.trayOn = true
+				startTray()
+			}
 			gtx := app.NewContext(&ops, e)
 			u.layout(gtx)
 			e.Frame(&ops)
@@ -163,15 +204,21 @@ func (u *formUI) layout(gtx layout.Context) layout.Dimensions {
 	if u.discBtn.Clicked(gtx) {
 		u.disconnect()
 	}
+	if u.installBtn.Clicked(gtx) {
+		u.install()
+	}
 
 	paint.Fill(gtx.Ops, u.th.Palette.Bg)
 	u.mu.Lock()
 	status := u.status
 	journal := tail(u.logText, 8)
 	running := u.running
+	connected := u.connected
 	u.mu.Unlock()
 	connLabel := "Подключить"
-	if running {
+	if running && !connected {
+		connLabel = "Подключение…"
+	} else if connected {
 		connLabel = "Подключено"
 	}
 
@@ -180,10 +227,17 @@ func (u *formUI) layout(gtx layout.Context) layout.Dimensions {
 			return material.H5(u.th, "newvpn").Layout(gtx)
 		},
 		func(gtx layout.Context) layout.Dimensions {
-			return material.Caption(u.th, u.path).Layout(gtx)
+			return material.Body1(u.th, status).Layout(gtx)
 		},
 		func(gtx layout.Context) layout.Dimensions {
-			return material.Body1(u.th, status).Layout(gtx)
+			return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
+				layout.Flexed(1, material.Button(u.th, &u.connBtn, connLabel).Layout),
+				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+				layout.Flexed(1, material.Button(u.th, &u.discBtn, "Отключить").Layout),
+			)
+		},
+		func(gtx layout.Context) layout.Dimensions {
+			return material.Caption(u.th, u.path).Layout(gtx)
 		},
 		u.labeled("Сервер", &u.server),
 		u.labeled("SNI", &u.sni),
@@ -212,17 +266,14 @@ func (u *formUI) layout(gtx layout.Context) layout.Dimensions {
 			u.labeled("Адрес клиента", &u.tunAddr),
 			u.labeled("Адрес сервера в туннеле", &u.tunPeer),
 			u.labeled("MTU", &u.tunMTU),
+			func(gtx layout.Context) layout.Dimensions {
+				return material.Button(u.th, &u.installBtn, "Установить приложение").Layout(gtx)
+			},
 		)
 	}
 	rows = append(rows,
 		func(gtx layout.Context) layout.Dimensions {
-			return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
-				layout.Flexed(1, material.Button(u.th, &u.saveBtn, "Сохранить").Layout),
-				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-				layout.Flexed(1, material.Button(u.th, &u.connBtn, connLabel).Layout),
-				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-				layout.Flexed(1, material.Button(u.th, &u.discBtn, "Отключить").Layout),
-			)
+			return material.Button(u.th, &u.saveBtn, "Сохранить").Layout(gtx)
 		},
 		func(gtx layout.Context) layout.Dimensions {
 			if journal == "" {
@@ -289,8 +340,13 @@ func (u *formUI) save() {
 func (u *formUI) connect() {
 	u.mu.Lock()
 	if u.running {
+		connected := u.connected
 		u.mu.Unlock()
-		u.setStatus("Уже подключено")
+		if connected {
+			u.setStatus("Уже подключено")
+		} else {
+			u.setStatus("Уже идёт подключение")
+		}
 		return
 	}
 	u.mu.Unlock()
@@ -315,25 +371,36 @@ func (u *formUI) connect() {
 	u.mu.Lock()
 	u.cancel = cancel
 	u.running = true
+	u.connected = false
 	u.status = "Подключение…"
 	u.mu.Unlock()
-	if u.win != nil {
-		u.win.Invalidate()
-	}
+	u.note(false, "Подключение…")
 	go func() {
-		err := client.Run(ctx, prepared)
+		err := client.Run(ctx, prepared, func(connected bool, message string) {
+			u.mu.Lock()
+			u.connected = connected
+			u.status = message
+			u.mu.Unlock()
+			state := 1
+			if connected {
+				state = 2
+			}
+			updateTray(message, state)
+			u.invalidate()
+		})
 		u.mu.Lock()
 		u.running = false
+		u.connected = false
 		u.cancel = nil
 		if err != nil {
 			u.status = err.Error()
 		} else {
 			u.status = "Отключено"
 		}
+		msg := u.status
 		u.mu.Unlock()
-		if u.win != nil {
-			u.win.Invalidate()
-		}
+		updateTray(msg, 0)
+		u.invalidate()
 	}()
 }
 
@@ -346,12 +413,38 @@ func (u *formUI) disconnect() {
 	}
 }
 
+func (u *formUI) install() {
+	msg, quit := installApp()
+	u.setStatus(msg)
+	if quit {
+		go os.Exit(0)
+	}
+}
+
+func (u *formUI) note(connected bool, msg string) {
+	state := 0
+	if connected {
+		state = 2
+	} else if msg == "Подключение…" {
+		state = 1
+	}
+	updateTray(msg, state)
+	u.invalidate()
+}
+
 func (u *formUI) setStatus(s string) {
 	u.mu.Lock()
 	u.status = s
 	u.mu.Unlock()
-	if u.win != nil {
-		u.win.Invalidate()
+	u.invalidate()
+}
+
+func (u *formUI) invalidate() {
+	u.mu.Lock()
+	win := u.win
+	u.mu.Unlock()
+	if win != nil {
+		win.Invalidate()
 	}
 }
 

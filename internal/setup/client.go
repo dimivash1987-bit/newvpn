@@ -268,7 +268,9 @@ func (m *clientMenu) connect() {
 	m.save()
 	m.printf("Подключение. Ctrl+C возвращает в меню.\n")
 	ctx, stop := cli.NotifyContext()
-	err = client.Run(ctx, cfg)
+	err = client.Run(ctx, cfg, func(connected bool, message string) {
+		m.printf("%s\n", message)
+	})
 	stop()
 	if err != nil && err != context.Canceled {
 		m.printf("Клиент остановился: %v\n", err)

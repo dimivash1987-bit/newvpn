@@ -10,7 +10,8 @@ import (
 )
 
 // Run поднимает локальные прокси и, если включено, TUN, пока ctx не отменён.
-func Run(ctx context.Context, cfg config.Client) error {
+// status может быть nil. Он вызывается, когда сессия с сервером установлена или оборвалась.
+func Run(ctx context.Context, cfg config.Client, status StatusFunc) error {
 	cfg, err := config.PrepareClient(cfg)
 	if err != nil {
 		return err
@@ -19,13 +20,21 @@ func Run(ctx context.Context, cfg config.Client) error {
 	if err != nil {
 		return err
 	}
-	if cfg.Tun != nil && cfg.Tun.Enabled {
+	d.SetStatusFunc(status)
+	tunOn := cfg.Tun != nil && cfg.Tun.Enabled
+	if tunOn {
 		if err := StartTUN(ctx, d, cfg); err != nil {
 			return err
 		}
+	} else if _, err := d.Session(ctx); err != nil {
+		return err
 	}
 	if cfg.SOCKS == "" && cfg.HTTP == "" {
-		return errors.New("не задан ни socks, ни http, ни tun")
+		if !tunOn {
+			return errors.New("не задан ни socks, ни http, ни tun")
+		}
+		<-ctx.Done()
+		return nil
 	}
 	errCh := make(chan error, 2)
 	if cfg.SOCKS != "" {
