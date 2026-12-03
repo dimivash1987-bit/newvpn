@@ -21,26 +21,19 @@ func StartTUN(ctx context.Context, d *Dialer, cfg config.Client) error {
 	if cfg.Tun == nil || !cfg.Tun.Enabled {
 		return nil
 	}
-	dev, err := tun.Open("")
-	if err != nil {
-		return err
-	}
 	host, _, err := net.SplitHostPort(cfg.Server)
 	if err != nil {
-		_ = dev.Close()
 		return err
 	}
 	ips, err := net.LookupIP(host)
 	if err != nil {
-		_ = dev.Close()
 		return err
 	}
 	if runtime.GOOS == "darwin" && os.Geteuid() != 0 {
 		d.emit(false, "Запрос прав администратора…")
 	}
-	cleanup, err := tun.SetupClient(dev.Name(), cfg.Tun.Address, cfg.Tun.Peer, cfg.Tun.MTU, ips)
+	dev, cleanup, err := tun.OpenElevated(cfg.Tun.Address, cfg.Tun.Peer, cfg.Tun.MTU, ips)
 	if err != nil {
-		_ = dev.Close()
 		return err
 	}
 	d.SetPacketHandler(func(pkt []byte) {

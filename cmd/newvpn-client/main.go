@@ -9,11 +9,15 @@ import (
 	"newvpn/internal/cli"
 	"newvpn/internal/client"
 	"newvpn/internal/config"
+	"newvpn/internal/tun"
 	"newvpn/internal/version"
 )
 
 func main() {
 	log.SetFlags(log.LstdFlags)
+	if code, ok := tun.Helper(os.Args[1:]); ok {
+		os.Exit(code)
+	}
 	args := os.Args[1:]
 	if len(args) > 0 {
 		switch args[0] {

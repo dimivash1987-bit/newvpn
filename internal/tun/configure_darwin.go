@@ -82,12 +82,23 @@ func routeCmds(ifname string, serverIPs []net.IP) (add, del [][]string, err erro
 	if err != nil {
 		return nil, nil, err
 	}
+	var ips []string
+	for _, ip := range serverIPs {
+		if v4 := ip.To4(); v4 != nil {
+			ips = append(ips, v4.String())
+		}
+	}
+	add, del = routeLists(ifname, gw, ips)
+	return add, del, nil
+}
+
+func routeLists(ifname, gw string, serverIPs []string) (add, del [][]string) {
 	var specs [][]string
 	for _, ip := range serverIPs {
-		if ip.To4() == nil {
+		if ip == "" {
 			continue
 		}
-		specs = append(specs, []string{"-host", ip.String(), gw})
+		specs = append(specs, []string{"-host", ip, gw})
 	}
 	specs = append(specs,
 		[]string{"-net", "0.0.0.0", "-netmask", "128.0.0.0", "-interface", ifname},
@@ -95,12 +106,9 @@ func routeCmds(ifname string, serverIPs []net.IP) (add, del [][]string, err erro
 	)
 	for _, spec := range specs {
 		add = append(add, append([]string{"route", "add"}, spec...))
-		del = append(del, append([]string{"route", "delete"}, spec...))
+		del = append([][]string{append([]string{"route", "delete"}, spec...)}, del...)
 	}
-	for i, j := 0, len(del)-1; i < j; i, j = i+1, j-1 {
-		del[i], del[j] = del[j], del[i]
-	}
-	return add, del, nil
+	return add, del
 }
 
 func darwinGateway() (string, error) {
