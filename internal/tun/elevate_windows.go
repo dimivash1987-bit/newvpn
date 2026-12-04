@@ -48,11 +48,16 @@ type shellExecuteInfoW struct {
 }
 
 var (
-	modShell32           = windows.NewLazySystemDLL("shell32.dll")
-	procShellExecuteExW  = modShell32.NewProc("ShellExecuteExW")
-	modUser32            = windows.NewLazySystemDLL("user32.dll")
-	procShowWindow       = modUser32.NewProc("ShowWindow")
-	procGetConsoleWindow = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetConsoleWindow")
+	modShell32                      = windows.NewLazySystemDLL("shell32.dll")
+	procShellExecuteExW             = modShell32.NewProc("ShellExecuteExW")
+	modUser32                       = windows.NewLazySystemDLL("user32.dll")
+	procShowWindow                  = modUser32.NewProc("ShowWindow")
+	procGetConsoleWindow            = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetConsoleWindow")
+	modIPHlp                        = windows.NewLazySystemDLL("iphlpapi.dll")
+	procInitializeIpForwardEntry    = modIPHlp.NewProc("InitializeIpForwardEntry")
+	procCreateIpForwardEntry2       = modIPHlp.NewProc("CreateIpForwardEntry2")
+	procDeleteIpForwardEntry2       = modIPHlp.NewProc("DeleteIpForwardEntry2")
+	procConvertInterfaceLuidToIndex = modIPHlp.NewProc("ConvertInterfaceLuidToIndex")
 )
 
 const seeMaskNoCloseProcess = 0x00000040
@@ -235,13 +240,13 @@ func bringUp(conn io.ReadWriteCloser, cfg tunArgs) error {
 		_ = adapter.Close()
 		return fmt.Errorf("не удалось открыть интерфейс: %w", err)
 	}
-	gw, err := defaultGateway()
+	gw, gwLUID, gwIndex, err := defaultUpstream(adapter.LUID())
 	if err != nil {
 		session.End()
 		_ = adapter.Close()
 		return err
 	}
-	cleanup, err := configureInterface(name, cfg.Local, cfg.MTU, gw, cfg.Servers)
+	cleanup, err := configureInterface(name, cfg.Local, cfg.MTU, gw, gwLUID, gwIndex, adapter.LUID(), cfg.Servers)
 	if err != nil {
 		session.End()
 		_ = adapter.Close()
@@ -273,10 +278,8 @@ func bridgeWintun(session wintun.Session, conn io.ReadWriteCloser, onStop func()
 				}
 				break
 			}
-			if len(packet) == 0 || len(packet) > 4096 {
-				if len(packet) > 0 {
-					session.ReleaseReceivePacket(packet)
-				}
+			if len(packet) < 20 || len(packet) > 4096 || packet[0]>>4 != 4 {
+				session.ReleaseReceivePacket(packet)
 				continue
 			}
 			clone := append([]byte(nil), packet...)
@@ -312,7 +315,7 @@ func bridgeWintun(session wintun.Session, conn io.ReadWriteCloser, onStop func()
 	<-done
 }
 
-func configureInterface(name, local string, mtu int, gateway string, servers []string) (func(), error) {
+func configureInterface(name, local string, mtu int, gateway string, gwLUID uint64, gwIndex uint32, tunLUID uint64, servers []string) (func(), error) {
 	var undo []func()
 	rollback := func() {
 		for i := len(undo) - 1; i >= 0; i-- {
@@ -330,30 +333,86 @@ func configureInterface(name, local string, mtu int, gateway string, servers []s
 		return nil, err
 	}
 	_ = netsh("interface", "ipv4", "set", "interface", "interface="+name, "metric=1")
-	for _, prefix := range []string{"0.0.0.0/1", "128.0.0.0/1"} {
-		prefix := prefix
-		if err := netsh("interface", "ipv4", "add", "route", "prefix="+prefix, "interface="+name, "metric=1", "store=active"); err != nil {
+	tunIndex := uint32(0)
+	_ = retry(func() error {
+		tunIndex = interfaceIndex(tunLUID)
+		if tunIndex == 0 {
+			return errors.New("интерфейс ещё не появился")
+		}
+		return nil
+	})
+	for _, spec := range windowsRoutePlan(gateway, servers) {
+		spec := spec
+		luid, index := gwLUID, gwIndex
+		if spec.Tunnel {
+			luid, index = tunLUID, tunIndex
+		}
+		row, err := addForward(luid, index, net.ParseIP(spec.Dest), spec.Bits, net.ParseIP(spec.Next))
+		if err != nil && spec.Tunnel {
+			err = retry(func() error {
+				var addErr error
+				row, addErr = addForward(luid, index, net.ParseIP(spec.Dest), spec.Bits, net.ParseIP(spec.Next))
+				return addErr
+			})
+		}
+		if err != nil {
+			// Отдельный маршрут до шлюза необязателен: до него часто уже есть сеть интерфейса.
+			if !spec.Tunnel && spec.Dest == gateway {
+				continue
+			}
 			rollback()
 			return nil, err
 		}
-		undo = append(undo, func() {
-			_ = netsh("interface", "ipv4", "delete", "route", "prefix="+prefix, "interface="+name, "store=active")
-		})
-	}
-	for _, ip := range servers {
-		ip := ip
-		_ = routeCmd("delete", ip)
-		if err := routeCmd("add", ip, "mask", "255.255.255.255", gateway, "metric", "1"); err != nil {
-			rollback()
-			return nil, err
-		}
-		undo = append(undo, func() { _ = routeCmd("delete", ip) })
+		saved := row
+		undo = append(undo, func() { _ = deleteForward(&saved) })
 	}
 	_ = netsh("advfirewall", "firewall", "add", "rule", "name="+name, "dir=in", "action=allow", "interface="+name, "profile=any")
 	undo = append(undo, func() {
 		_ = netsh("advfirewall", "firewall", "delete", "rule", "name="+name)
 	})
 	return rollback, nil
+}
+
+func addForward(luid uint64, index uint32, dest net.IP, bits uint8, next net.IP) (windows.MibIpForwardRow2, error) {
+	row := windows.MibIpForwardRow2{}
+	procInitializeIpForwardEntry.Call(uintptr(unsafe.Pointer(&row)))
+	row.InterfaceLuid = luid
+	row.InterfaceIndex = index
+	setSockaddr4(&row.DestinationPrefix.Prefix, dest)
+	row.DestinationPrefix.PrefixLength = bits
+	setSockaddr4(&row.NextHop, next)
+	row.Metric = 1
+	r, _, _ := procCreateIpForwardEntry2.Call(uintptr(unsafe.Pointer(&row)))
+	if r == 0 || r == uintptr(windows.ERROR_OBJECT_ALREADY_EXISTS) {
+		return row, nil
+	}
+	return row, fmt.Errorf("маршрут %s/%d: %s", dest, bits, syscall.Errno(r))
+}
+
+func deleteForward(row *windows.MibIpForwardRow2) error {
+	r, _, _ := procDeleteIpForwardEntry2.Call(uintptr(unsafe.Pointer(row)))
+	if r != 0 && r != uintptr(windows.ERROR_NOT_FOUND) {
+		return syscall.Errno(r)
+	}
+	return nil
+}
+
+func interfaceIndex(luid uint64) uint32 {
+	var idx uint32
+	r, _, _ := procConvertInterfaceLuidToIndex.Call(uintptr(unsafe.Pointer(&luid)), uintptr(unsafe.Pointer(&idx)))
+	if r != 0 {
+		return 0
+	}
+	return idx
+}
+
+func setSockaddr4(sa *windows.RawSockaddrInet, ip net.IP) {
+	sa.Family = windows.AF_INET
+	v4 := ip.To4()
+	if v4 == nil {
+		v4 = net.IPv4zero.To4()
+	}
+	*(*[4]byte)(unsafe.Pointer(&sa.Data[0])) = *(*[4]byte)(v4)
 }
 
 func installWintunDLL() error {
@@ -372,31 +431,37 @@ func installWintunDLL() error {
 	return nil
 }
 
-func defaultGateway() (string, error) {
+func defaultUpstream(skipLUID uint64) (gateway string, luid uint64, index uint32, err error) {
 	var table *windows.MibIpForwardTable2
-	if err := windows.GetIpForwardTable2(windows.AF_INET, &table); err != nil {
-		return "", fmt.Errorf("таблица маршрутов: %w", err)
+	if err = windows.GetIpForwardTable2(windows.AF_INET, &table); err != nil {
+		return "", 0, 0, fmt.Errorf("таблица маршрутов: %w", err)
 	}
 	defer windows.FreeMibTable(unsafe.Pointer(table))
 	bestMetric := uint32(0xffffffff)
-	var best net.IP
+	found := false
 	for _, row := range table.Rows() {
 		if row.DestinationPrefix.PrefixLength != 0 || row.DestinationPrefix.Prefix.Family != windows.AF_INET {
 			continue
 		}
+		if row.Loopback != 0 || row.InterfaceLuid == 0 || row.InterfaceLuid == skipLUID {
+			continue
+		}
 		ip := ipv4FromSockaddr(row.NextHop)
-		if ip == nil || ip.IsUnspecified() {
+		if ip == nil {
 			continue
 		}
 		if row.Metric < bestMetric {
 			bestMetric = row.Metric
-			best = ip
+			gateway = ip.String()
+			luid = row.InterfaceLuid
+			index = row.InterfaceIndex
+			found = true
 		}
 	}
-	if best == nil {
-		return "", errors.New("не найден маршрут по умолчанию")
+	if !found {
+		return "", 0, 0, errors.New("не найден маршрут по умолчанию")
 	}
-	return best.String(), nil
+	return gateway, luid, index, nil
 }
 
 func ipv4FromSockaddr(sa windows.RawSockaddrInet) net.IP {
@@ -560,10 +625,6 @@ func hideConsole() {
 
 func netsh(args ...string) error {
 	return runTool("netsh", args...)
-}
-
-func routeCmd(args ...string) error {
-	return runTool("route", args...)
 }
 
 func runTool(name string, args ...string) error {
