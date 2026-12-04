@@ -58,16 +58,12 @@ type routePlan struct {
 func windowsRoutePlan(gateway string, servers []string) []routePlan {
 	var plan []routePlan
 	seen := map[string]bool{}
-	if gateway != "" && gateway != "0.0.0.0" {
-		plan = append(plan, routePlan{Dest: gateway, Bits: 32, Next: gateway})
-		seen[gateway] = true
-	}
 	next := gateway
 	if next == "" || next == "0.0.0.0" {
 		next = "0.0.0.0"
 	}
 	for _, ip := range servers {
-		if ip == "" || seen[ip] {
+		if ip == "" || ip == "0.0.0.0" || seen[ip] {
 			continue
 		}
 		seen[ip] = true

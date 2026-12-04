@@ -1,4 +1,4 @@
-VERSION ?= 0.8.2
+VERSION ?= 0.8.3
 LDFLAGS := -s -w -X newvpn/internal/version.Version=$(VERSION)
 
 .PHONY: test build

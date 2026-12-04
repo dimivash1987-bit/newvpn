@@ -48,16 +48,20 @@ type shellExecuteInfoW struct {
 }
 
 var (
-	modShell32                      = windows.NewLazySystemDLL("shell32.dll")
-	procShellExecuteExW             = modShell32.NewProc("ShellExecuteExW")
-	modUser32                       = windows.NewLazySystemDLL("user32.dll")
-	procShowWindow                  = modUser32.NewProc("ShowWindow")
-	procGetConsoleWindow            = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetConsoleWindow")
-	modIPHlp                        = windows.NewLazySystemDLL("iphlpapi.dll")
-	procInitializeIpForwardEntry    = modIPHlp.NewProc("InitializeIpForwardEntry")
-	procCreateIpForwardEntry2       = modIPHlp.NewProc("CreateIpForwardEntry2")
-	procDeleteIpForwardEntry2       = modIPHlp.NewProc("DeleteIpForwardEntry2")
-	procConvertInterfaceLuidToIndex = modIPHlp.NewProc("ConvertInterfaceLuidToIndex")
+	modShell32                          = windows.NewLazySystemDLL("shell32.dll")
+	procShellExecuteExW                 = modShell32.NewProc("ShellExecuteExW")
+	modUser32                           = windows.NewLazySystemDLL("user32.dll")
+	procShowWindow                      = modUser32.NewProc("ShowWindow")
+	procGetConsoleWindow                = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetConsoleWindow")
+	modIPHlp                            = windows.NewLazySystemDLL("iphlpapi.dll")
+	procInitializeIpForwardEntry        = modIPHlp.NewProc("InitializeIpForwardEntry")
+	procCreateIpForwardEntry2           = modIPHlp.NewProc("CreateIpForwardEntry2")
+	procDeleteIpForwardEntry2           = modIPHlp.NewProc("DeleteIpForwardEntry2")
+	procConvertInterfaceLuidToIndex     = modIPHlp.NewProc("ConvertInterfaceLuidToIndex")
+	procInitializeIpInterfaceEntry      = modIPHlp.NewProc("InitializeIpInterfaceEntry")
+	procSetIpInterfaceEntry             = modIPHlp.NewProc("SetIpInterfaceEntry")
+	procInitializeUnicastIpAddressEntry = modIPHlp.NewProc("InitializeUnicastIpAddressEntry")
+	procCreateUnicastIpAddressEntry     = modIPHlp.NewProc("CreateUnicastIpAddressEntry")
 )
 
 const seeMaskNoCloseProcess = 0x00000040
@@ -322,25 +326,28 @@ func configureInterface(name, local string, mtu int, gateway string, gwLUID uint
 			undo[i]()
 		}
 	}
-	err := retry(func() error {
-		return netsh("interface", "ipv4", "set", "address", "name="+name, "source=static", "address="+local, "mask=255.255.255.255", "gateway=none")
-	})
-	if err != nil {
-		return nil, err
-	}
-	if err := netsh("interface", "ipv4", "set", "subinterface", "interface="+name, fmt.Sprintf("mtu=%d", mtu), "store=active"); err != nil {
-		rollback()
-		return nil, err
-	}
-	_ = netsh("interface", "ipv4", "set", "interface", "interface="+name, "metric=1")
 	tunIndex := uint32(0)
-	_ = retry(func() error {
+	if err := retry(func() error {
 		tunIndex = interfaceIndex(tunLUID)
 		if tunIndex == 0 {
 			return errors.New("интерфейс ещё не появился")
 		}
 		return nil
-	})
+	}); err != nil {
+		return nil, err
+	}
+	// Иначе адрес навсегда остаётся tentative: Wintun не отвечает на ARP,
+	// и Windows не отправляет с него пакеты.
+	if err := retry(func() error {
+		return prepareTunnelInterface(tunLUID, mtu)
+	}); err != nil {
+		return nil, err
+	}
+	if err := retry(func() error {
+		return addTunnelAddress(tunLUID, tunIndex, net.ParseIP(local))
+	}); err != nil {
+		return nil, err
+	}
 	for _, spec := range windowsRoutePlan(gateway, servers) {
 		spec := spec
 		luid, index := gwLUID, gwIndex
@@ -366,6 +373,8 @@ func configureInterface(name, local string, mtu int, gateway string, gwLUID uint
 		saved := row
 		undo = append(undo, func() { _ = deleteForward(&saved) })
 	}
+	_ = netsh("interface", "ipv4", "set", "dnsservers", "name="+name, "source=static", "address=1.1.1.1", "register=none", "validate=no")
+	_ = netsh("interface", "ipv4", "add", "dnsservers", "name="+name, "address=8.8.8.8", "index=2", "validate=no")
 	_ = netsh("advfirewall", "firewall", "add", "rule", "name="+name, "dir=in", "action=allow", "interface="+name, "profile=any")
 	undo = append(undo, func() {
 		_ = netsh("advfirewall", "firewall", "delete", "rule", "name="+name)
@@ -382,6 +391,9 @@ func addForward(luid uint64, index uint32, dest net.IP, bits uint8, next net.IP)
 	row.DestinationPrefix.PrefixLength = bits
 	setSockaddr4(&row.NextHop, next)
 	row.Metric = 1
+	if row.SitePrefixLength > 32 {
+		row.SitePrefixLength = 0
+	}
 	r, _, _ := procCreateIpForwardEntry2.Call(uintptr(unsafe.Pointer(&row)))
 	if r == 0 || r == uintptr(windows.ERROR_OBJECT_ALREADY_EXISTS) {
 		return row, nil
@@ -413,6 +425,52 @@ func setSockaddr4(sa *windows.RawSockaddrInet, ip net.IP) {
 		v4 = net.IPv4zero.To4()
 	}
 	*(*[4]byte)(unsafe.Pointer(&sa.Data[0])) = *(*[4]byte)(v4)
+}
+
+func prepareTunnelInterface(luid uint64, mtu int) error {
+	var row windows.MibIpInterfaceRow
+	procInitializeIpInterfaceEntry.Call(uintptr(unsafe.Pointer(&row)))
+	row.Family = windows.AF_INET
+	row.InterfaceLuid = luid
+	if err := windows.GetIpInterfaceEntry(&row); err != nil {
+		return err
+	}
+	if row.SitePrefixLength > 32 {
+		row.SitePrefixLength = 0
+	}
+	row.RouterDiscoveryBehavior = 0
+	row.DadTransmits = 0
+	row.UseAutomaticMetric = 0
+	row.Metric = 0
+	row.NlMtu = uint32(mtu)
+	row.UseNeighborUnreachabilityDetection = 0
+	row.ManagedAddressConfigurationSupported = 0
+	row.OtherStatefulConfigurationSupported = 0
+	r, _, _ := procSetIpInterfaceEntry.Call(uintptr(unsafe.Pointer(&row)))
+	if r != 0 {
+		return syscall.Errno(r)
+	}
+	return nil
+}
+
+func addTunnelAddress(luid uint64, index uint32, ip net.IP) error {
+	var row windows.MibUnicastIpAddressRow
+	procInitializeUnicastIpAddressEntry.Call(uintptr(unsafe.Pointer(&row)))
+	setSockaddr4((*windows.RawSockaddrInet)(unsafe.Pointer(&row.Address)), ip)
+	row.InterfaceLuid = luid
+	row.InterfaceIndex = index
+	row.OnLinkPrefixLength = 32
+	row.DadState = windows.IpDadStatePreferred
+	row.PrefixOrigin = windows.IpPrefixOriginManual
+	row.SuffixOrigin = windows.IpSuffixOriginManual
+	row.ValidLifetime = 0xffffffff
+	row.PreferredLifetime = 0xffffffff
+	row.SkipAsSource = 0
+	r, _, _ := procCreateUnicastIpAddressEntry.Call(uintptr(unsafe.Pointer(&row)))
+	if r != 0 && r != uintptr(windows.ERROR_OBJECT_ALREADY_EXISTS) {
+		return syscall.Errno(r)
+	}
+	return nil
 }
 
 func installWintunDLL() error {

@@ -20,20 +20,17 @@ func TestParseTunArgs(t *testing.T) {
 
 func TestWindowsRoutePlanKeepsServerOffTunnel(t *testing.T) {
 	plan := windowsRoutePlan("192.168.0.1", []string{"1.2.3.4"})
-	if len(plan) != 4 {
+	if len(plan) != 3 {
 		t.Fatalf("%+v", plan)
 	}
-	if plan[0].Dest != "192.168.0.1" || plan[0].Tunnel || plan[0].Bits != 32 {
-		t.Fatalf("шлюз: %+v", plan[0])
+	if plan[0].Dest != "1.2.3.4" || plan[0].Next != "192.168.0.1" || plan[0].Tunnel || plan[0].Bits != 32 {
+		t.Fatalf("сервер: %+v", plan[0])
 	}
-	if plan[1].Dest != "1.2.3.4" || plan[1].Next != "192.168.0.1" || plan[1].Tunnel {
-		t.Fatalf("сервер: %+v", plan[1])
+	if !plan[1].Tunnel || plan[1].Next != "0.0.0.0" || plan[1].Dest != "0.0.0.0" || plan[1].Bits != 1 {
+		t.Fatalf("первая половина: %+v", plan[1])
 	}
-	if !plan[2].Tunnel || plan[2].Next != "0.0.0.0" || plan[2].Dest != "0.0.0.0" || plan[2].Bits != 1 {
-		t.Fatalf("первая половина: %+v", plan[2])
-	}
-	if !plan[3].Tunnel || plan[3].Dest != "128.0.0.0" {
-		t.Fatalf("вторая половина: %+v", plan[3])
+	if !plan[2].Tunnel || plan[2].Dest != "128.0.0.0" {
+		t.Fatalf("вторая половина: %+v", plan[2])
 	}
 }
 
