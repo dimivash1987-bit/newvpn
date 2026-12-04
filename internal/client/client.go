@@ -79,6 +79,16 @@ func (d *Dialer) SetPacketHandler(fn func([]byte)) {
 	d.mu.Unlock()
 }
 
+// Tunnel возвращает адрес, который сервер выдал для этого подключения.
+func (d *Dialer) Tunnel() (address, peer string, mtu int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.cfg.Tun == nil {
+		return "", "", 0
+	}
+	return d.cfg.Tun.Address, d.cfg.Tun.Peer, d.cfg.Tun.MTU
+}
+
 // Close обрывает текущую сессию. Повторный вызов ничего не делает.
 func (d *Dialer) Close() {
 	d.mu.Lock()
@@ -165,10 +175,25 @@ func (d *Dialer) handshake(ctx context.Context) (*tunnel.Session, bool, error) {
 		_ = conn.Close()
 		return nil, false, err
 	}
-	status, err := protocol.ReadWelcome(conn)
+	status, offer, err := protocol.ReadWelcome(conn)
 	if err != nil {
 		_ = conn.Close()
 		return nil, false, err
+	}
+	if mode == protocol.ModeTUN && status == protocol.StatusOK {
+		if offer.Tun == nil || offer.Tun.Address == "" || offer.Tun.Peer == "" {
+			_ = conn.Close()
+			return nil, false, errors.New("сервер не передал параметры туннеля")
+		}
+		if d.cfg.Tun == nil {
+			d.cfg.Tun = &config.ClientTun{Enabled: true}
+		}
+		d.cfg.Tun.Address = offer.Tun.Address
+		d.cfg.Tun.Peer = offer.Tun.Peer
+		d.cfg.Tun.MTU = offer.Tun.MTU
+		if d.cfg.Tun.MTU <= 0 {
+			d.cfg.Tun.MTU = 1280
+		}
 	}
 	tunOK := false
 	switch status {

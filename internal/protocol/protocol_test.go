@@ -35,15 +35,16 @@ func TestHelloRoundTrip(t *testing.T) {
 
 func TestWelcome(t *testing.T) {
 	var buf bytes.Buffer
-	if err := WriteWelcome(&buf, StatusTunBusy); err != nil {
+	want := Offer{Tun: &TunOffer{Address: "10.77.0.2/32", Peer: "10.77.0.1", MTU: 1280}}
+	if err := WriteWelcome(&buf, StatusOK, want); err != nil {
 		t.Fatal(err)
 	}
-	got, err := ReadWelcome(&buf)
+	status, got, err := ReadWelcome(&buf)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != StatusTunBusy {
-		t.Fatalf("статус %d", got)
+	if status != StatusOK || got.Tun == nil || got.Tun.Address != want.Tun.Address || got.Tun.Peer != want.Tun.Peer || got.Tun.MTU != want.Tun.MTU {
+		t.Fatalf("%d %#v", status, got.Tun)
 	}
 }
 

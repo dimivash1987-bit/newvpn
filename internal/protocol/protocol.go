@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -137,37 +138,78 @@ func ReadHelloTail(r io.Reader) (byte, error) {
 	}
 }
 
-// WriteWelcome отвечает на приветствие.
-func WriteWelcome(w io.Writer, status byte) error {
+// Offer — параметры, которые сервер сообщает клиенту после проверки пароля.
+type Offer struct {
+	Tun *TunOffer `json:"tun,omitempty"`
+}
+
+// TunOffer — адрес клиента в туннеле. Его задаёт сервер, не пользователь.
+type TunOffer struct {
+	Address string `json:"address"`
+	Peer    string `json:"peer"`
+	MTU     int    `json:"mtu"`
+}
+
+// WriteWelcome отвечает на приветствие и передаёт параметры сессии.
+func WriteWelcome(w io.Writer, status byte, offer Offer) error {
+	payload, err := json.Marshal(offer)
+	if err != nil {
+		return err
+	}
+	if len(payload) > 4096 {
+		return errors.New("слишком большой ответ сервера")
+	}
 	padN := randInt(64)
-	buf := make([]byte, 3+padN)
+	buf := make([]byte, 3+padN+2+len(payload))
 	buf[0] = status
 	binary.BigEndian.PutUint16(buf[1:3], uint16(padN))
 	if padN > 0 {
-		if _, err := rand.Read(buf[3:]); err != nil {
+		if _, err := rand.Read(buf[3 : 3+padN]); err != nil {
 			return err
 		}
 	}
-	_, err := w.Write(buf)
+	binary.BigEndian.PutUint16(buf[3+padN:], uint16(len(payload)))
+	copy(buf[5+padN:], payload)
+	_, err = w.Write(buf)
 	return err
 }
 
-// ReadWelcome читает ответ сервера.
-func ReadWelcome(r io.Reader) (byte, error) {
+// ReadWelcome читает ответ сервера и параметры сессии.
+func ReadWelcome(r io.Reader) (byte, Offer, error) {
 	var hdr [3]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return 0, err
+		return 0, Offer{}, err
 	}
 	padN := binary.BigEndian.Uint16(hdr[1:3])
 	if padN > MaxHelloPad {
-		return 0, errors.New("слишком большой отступ в ответе")
+		return 0, Offer{}, errors.New("слишком большой отступ в ответе")
 	}
 	if padN > 0 {
 		if _, err := io.CopyN(io.Discard, r, int64(padN)); err != nil {
-			return 0, err
+			return 0, Offer{}, err
 		}
 	}
-	return hdr[0], nil
+	var ln [2]byte
+	if _, err := io.ReadFull(r, ln[:]); err != nil {
+		return 0, Offer{}, err
+	}
+	n := int(binary.BigEndian.Uint16(ln[:]))
+	if n > 4096 {
+		return 0, Offer{}, errors.New("слишком большой ответ сервера")
+	}
+	payload := make([]byte, n)
+	if n > 0 {
+		if _, err := io.ReadFull(r, payload); err != nil {
+			return 0, Offer{}, err
+		}
+	}
+	var offer Offer
+	if n > 0 {
+		if err := json.Unmarshal(payload, &offer); err != nil {
+			return 0, Offer{}, fmt.Errorf("параметры сервера: %w", err)
+		}
+	}
+	return hdr[0], offer, nil
 }
 
 // WriteFrame записывает один кадр. Размер слегка меняется за счёт отступа,

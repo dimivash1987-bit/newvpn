@@ -176,7 +176,7 @@ func (s *Server) handle(raw net.Conn) {
 	if mode == protocol.ModeTUN {
 		status = s.claimTun(sess)
 	}
-	if err := protocol.WriteWelcome(tlsConn, status); err != nil {
+	if err := protocol.WriteWelcome(tlsConn, status, s.offer()); err != nil {
 		return
 	}
 	_ = tlsConn.SetDeadline(time.Time{})
@@ -203,6 +203,39 @@ func (s *Server) handle(raw net.Conn) {
 	log.Printf("туннель %s", raw.RemoteAddr())
 	sess.Start()
 	<-sess.Done()
+}
+
+func (s *Server) offer() protocol.Offer {
+	if s.cfg.Tun == nil || !s.cfg.Tun.Enabled || s.tunDev == nil {
+		return protocol.Offer{}
+	}
+	address, peer, mtu, err := clientTunnel(s.cfg.Tun.Address, s.cfg.Tun.MTU)
+	if err != nil {
+		log.Printf("параметры TUN: %v", err)
+		return protocol.Offer{}
+	}
+	return protocol.Offer{Tun: &protocol.TunOffer{Address: address, Peer: peer, MTU: mtu}}
+}
+
+func clientTunnel(serverCIDR string, mtu int) (address, peer string, mtuOut int, err error) {
+	ip, network, err := net.ParseCIDR(serverCIDR)
+	if err != nil {
+		return "", "", 0, err
+	}
+	v4 := ip.To4()
+	if v4 == nil {
+		return "", "", 0, errors.New("TUN сервера должен быть IPv4")
+	}
+	next := make(net.IP, len(v4))
+	copy(next, v4)
+	next[3]++
+	if !network.Contains(next) {
+		return "", "", 0, errors.New("в сети TUN нет адреса для клиента")
+	}
+	if mtu <= 0 {
+		mtu = 1280
+	}
+	return next.String() + "/32", v4.String(), mtu, nil
 }
 
 func (s *Server) claimTun(sess *tunnel.Session) byte {

@@ -10,7 +10,6 @@ import (
 	"log"
 	"os"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -38,17 +37,17 @@ func Run(path string) {
 }
 
 type formUI struct {
-	path string
-	cfg  config.Client
-	th   *material.Theme
-	list widget.List
+	path     string
+	settings config.Settings
+	th       *material.Theme
+	list     widget.List
 
-	server, sni, pass, pin, ca, socks, http widget.Editor
-	tunAddr, tunPeer, tunMTU                widget.Editor
-	insecure, tunOn                         widget.Bool
-	fp                                      int
-	fpBtn, saveBtn, connBtn, discBtn        widget.Clickable
-	installBtn                              widget.Clickable
+	server, pass                     widget.Editor
+	tunOn                            widget.Bool
+	picks                            []widget.Clickable
+	addBtn, delBtn                   widget.Clickable
+	saveBtn, connBtn, discBtn        widget.Clickable
+	installBtn                       widget.Clickable
 
 	mu        sync.Mutex
 	status    string
@@ -69,51 +68,33 @@ func newUI(path string) *formUI {
 	th.Palette.ContrastBg = color.NRGBA{R: 0x2c, G: 0x4a, B: 0x34, A: 0xff}
 	th.Palette.ContrastFg = color.NRGBA{R: 0xff, G: 0xff, B: 0xff, A: 0xff}
 
-	ui := &formUI{path: path, th: th, cfg: config.NewClient()}
+	ui := &formUI{path: path, th: th, settings: config.NewSettings()}
 	ui.list.Axis = layout.Vertical
 	for _, ed := range ui.editors() {
 		ed.SingleLine = true
 	}
 	ui.pass.Mask = '•'
 
-	cfg, err := config.ReadClient(path)
+	settings, err := config.ReadSettings(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			ui.status = "Новый файл настроек"
 		} else {
 			ui.status = err.Error()
 		}
-		cfg = config.NewClient()
+		settings = config.NewSettings()
 	} else {
 		ui.status = "Настройки загружены"
 	}
-	ui.cfg = cfg
-	ui.server.SetText(cfg.Server)
-	ui.sni.SetText(cfg.SNI)
-	ui.pass.SetText(cfg.Password)
-	ui.pin.SetText(cfg.Pin)
-	ui.ca.SetText(cfg.CAFile)
-	ui.socks.SetText(cfg.SOCKS)
-	ui.http.SetText(cfg.HTTP)
-	if cfg.Tun != nil {
-		ui.tunOn.Value = cfg.Tun.Enabled
-		ui.tunAddr.SetText(cfg.Tun.Address)
-		ui.tunPeer.SetText(cfg.Tun.Peer)
-		ui.tunMTU.SetText(strconv.Itoa(cfg.Tun.MTU))
-	}
-	ui.insecure.Value = cfg.Insecure
-	for i, name := range config.Fingerprints() {
-		if name == cfg.Fingerprint {
-			ui.fp = i
-		}
-	}
+	ui.settings = settings
+	ui.loadEditors()
 	log.SetFlags(log.Ltime)
 	log.SetOutput(io.MultiWriter(os.Stderr, ui))
 	return ui
 }
 
 func (u *formUI) editors() []*widget.Editor {
-	return []*widget.Editor{&u.server, &u.sni, &u.pass, &u.pin, &u.ca, &u.socks, &u.http, &u.tunAddr, &u.tunPeer, &u.tunMTU}
+	return []*widget.Editor{&u.server, &u.pass}
 }
 
 func (u *formUI) Write(p []byte) (int, error) {
@@ -150,8 +131,8 @@ func (u *formUI) openWindow() {
 	w := new(app.Window)
 	w.Option(
 		app.Title("newvpn"),
-		app.Size(unit.Dp(560), unit.Dp(780)),
-		app.MinSize(unit.Dp(440), unit.Dp(560)),
+		app.Size(unit.Dp(560), unit.Dp(560)),
+		app.MinSize(unit.Dp(440), unit.Dp(420)),
 	)
 	u.mu.Lock()
 	u.win = w
@@ -192,8 +173,22 @@ func (u *formUI) loop(w *app.Window) error {
 }
 
 func (u *formUI) layout(gtx layout.Context) layout.Dimensions {
-	if u.fpBtn.Clicked(gtx) {
-		u.fp = (u.fp + 1) % len(config.Fingerprints())
+	u.flush()
+	for len(u.picks) < len(u.settings.Servers) {
+		u.picks = append(u.picks, widget.Clickable{})
+	}
+	picked := -1
+	for i := range u.settings.Servers {
+		if u.picks[i].Clicked(gtx) {
+			picked = i
+		}
+	}
+	if picked >= 0 {
+		u.selectServer(picked)
+	} else if u.addBtn.Clicked(gtx) {
+		u.addServer()
+	} else if u.delBtn.Clicked(gtx) {
+		u.deleteServer()
 	}
 	if u.saveBtn.Clicked(gtx) {
 		u.save()
@@ -239,37 +234,50 @@ func (u *formUI) layout(gtx layout.Context) layout.Dimensions {
 		func(gtx layout.Context) layout.Dimensions {
 			return material.Caption(u.th, u.path).Layout(gtx)
 		},
-		u.labeled("Сервер", &u.server),
-		u.labeled("SNI", &u.sni),
-		u.labeled("Пароль", &u.pass),
 		func(gtx layout.Context) layout.Dimensions {
-			name := config.Fingerprints()[u.fp]
-			return material.Button(u.th, &u.fpBtn, "Отпечаток: "+name).Layout(gtx)
+			return material.Body2(u.th, "Серверы").Layout(gtx)
 		},
-		u.labeled("Закрепление ключа (SHA-256)", &u.pin),
-		u.labeled("Файл своего CA", &u.ca),
-		func(gtx layout.Context) layout.Dimensions {
-			return material.CheckBox(u.th, &u.insecure, "Не проверять сертификат").Layout(gtx)
-		},
-		u.labeled("SOCKS5", &u.socks),
-		u.labeled("HTTP-прокси", &u.http),
 	}
+	for i := range u.settings.Servers {
+		i := i
+		rows = append(rows, func(gtx layout.Context) layout.Dimensions {
+			label := strings.TrimSpace(u.settings.Servers[i].Address)
+			if label == "" {
+				label = "новый сервер"
+			}
+			if i == u.settings.Current {
+				label = "● " + label
+			}
+			return material.Button(u.th, &u.picks[i], label).Layout(gtx)
+		})
+	}
+	rows = append(rows,
+		func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
+				layout.Flexed(1, material.Button(u.th, &u.addBtn, "Добавить сервер").Layout),
+				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+				layout.Flexed(1, material.Button(u.th, &u.delBtn, "Удалить сервер").Layout),
+			)
+		},
+		func(gtx layout.Context) layout.Dimensions {
+			return material.Body2(u.th, "Настройки выбранного сервера").Layout(gtx)
+		},
+		u.labeled("Адрес", &u.server),
+		u.labeled("Пароль", &u.pass),
+	)
 	if runtime.GOOS == "windows" {
 		rows = append(rows, func(gtx layout.Context) layout.Dimensions {
-			return material.Body2(u.th, "На Windows полный TUN недоступен. Используются локальные прокси.").Layout(gtx)
+			return material.Body2(u.th, "На Windows полный TUN недоступен. Браузер можно направить на локальные SOCKS и HTTP.").Layout(gtx)
 		})
 	} else {
-		rows = append(rows,
-			func(gtx layout.Context) layout.Dimensions {
-				return material.CheckBox(u.th, &u.tunOn, "Полный TUN (система запросит пароль администратора)").Layout(gtx)
-			},
-			u.labeled("Адрес клиента", &u.tunAddr),
-			u.labeled("Адрес сервера в туннеле", &u.tunPeer),
-			u.labeled("MTU", &u.tunMTU),
-			func(gtx layout.Context) layout.Dimensions {
-				return material.Button(u.th, &u.installBtn, "Установить приложение").Layout(gtx)
-			},
-		)
+		rows = append(rows, func(gtx layout.Context) layout.Dimensions {
+			return material.CheckBox(u.th, &u.tunOn, "Режим TUN").Layout(gtx)
+		})
+	}
+	if runtime.GOOS == "darwin" {
+		rows = append(rows, func(gtx layout.Context) layout.Dimensions {
+			return material.Button(u.th, &u.installBtn, "Установить приложение").Layout(gtx)
+		})
 	}
 	rows = append(rows,
 		func(gtx layout.Context) layout.Dimensions {
@@ -300,40 +308,50 @@ func (u *formUI) labeled(title string, ed *widget.Editor) layout.Widget {
 	}
 }
 
-func (u *formUI) form() config.Client {
-	cfg := u.cfg
-	base := config.NewClient()
-	if cfg.Tun != nil {
-		t := *cfg.Tun
-		cfg.Tun = &t
-	} else {
-		cfg.Tun = base.Tun
+func (u *formUI) loadEditors() {
+	ep := u.settings.CurrentEndpoint()
+	u.server.SetText(ep.Address)
+	u.pass.SetText(ep.Password)
+	u.tunOn.Value = ep.Tun
+}
+
+func (u *formUI) flush() {
+	ep := u.settings.CurrentEndpoint()
+	ep.Address = strings.TrimSpace(u.server.Text())
+	ep.Password = u.pass.Text()
+	if runtime.GOOS != "windows" {
+		ep.Tun = u.tunOn.Value
 	}
-	cfg.Server = strings.TrimSpace(u.server.Text())
-	cfg.SNI = strings.TrimSpace(u.sni.Text())
-	cfg.Password = u.pass.Text()
-	cfg.Pin = strings.TrimSpace(u.pin.Text())
-	cfg.CAFile = strings.TrimSpace(u.ca.Text())
-	cfg.SOCKS = strings.TrimSpace(u.socks.Text())
-	cfg.HTTP = strings.TrimSpace(u.http.Text())
-	cfg.Insecure = u.insecure.Value
-	cfg.Fingerprint = config.Fingerprints()[u.fp]
-	cfg.Tun.Enabled = u.tunOn.Value
-	cfg.Tun.Address = strings.TrimSpace(u.tunAddr.Text())
-	cfg.Tun.Peer = strings.TrimSpace(u.tunPeer.Text())
-	if n, err := strconv.Atoi(strings.TrimSpace(u.tunMTU.Text())); err == nil {
-		cfg.Tun.MTU = n
+	u.settings.SetCurrent(ep)
+}
+
+func (u *formUI) selectServer(i int) {
+	if i == u.settings.Current {
+		return
 	}
-	return cfg
+	u.flush()
+	u.settings.Select(i)
+	u.loadEditors()
+}
+
+func (u *formUI) addServer() {
+	u.flush()
+	u.settings.Add()
+	u.loadEditors()
+}
+
+func (u *formUI) deleteServer() {
+	u.settings.DeleteCurrent()
+	u.loadEditors()
+	u.setStatus("Сервер удалён")
 }
 
 func (u *formUI) save() {
-	cfg := u.form()
-	if err := config.SaveClient(u.path, cfg); err != nil {
+	u.flush()
+	if err := config.SaveSettings(u.path, u.settings); err != nil {
 		u.setStatus(err.Error())
 		return
 	}
-	u.cfg = cfg
 	u.setStatus("Сохранено")
 }
 
@@ -351,7 +369,8 @@ func (u *formUI) connect() {
 	}
 	u.mu.Unlock()
 
-	cfg := u.form()
+	u.flush()
+	cfg := u.settings.Active()
 	if runtime.GOOS == "windows" && cfg.Tun != nil {
 		t := *cfg.Tun
 		t.Enabled = false
@@ -362,11 +381,10 @@ func (u *formUI) connect() {
 		u.setStatus(err.Error())
 		return
 	}
-	if err := config.SaveClient(u.path, prepared); err != nil {
+	if err := config.SaveSettings(u.path, u.settings); err != nil {
 		u.setStatus(err.Error())
 		return
 	}
-	u.cfg = prepared
 	ctx, cancel := context.WithCancel(context.Background())
 	u.mu.Lock()
 	u.cancel = cancel

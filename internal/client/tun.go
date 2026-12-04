@@ -29,27 +29,24 @@ func StartTUN(ctx context.Context, d *Dialer, cfg config.Client) error {
 	if err != nil {
 		return err
 	}
+	if _, err := d.Session(ctx); err != nil {
+		return err
+	}
+	if !d.TunOK() {
+		return errors.New("сервер не включил пакетный режим")
+	}
+	address, peer, mtu := d.Tunnel()
 	if runtime.GOOS == "darwin" && os.Geteuid() != 0 {
 		d.emit(false, "Запрос прав администратора…")
 	}
-	dev, cleanup, err := tun.OpenElevated(cfg.Tun.Address, cfg.Tun.Peer, cfg.Tun.MTU, ips)
+	dev, cleanup, err := tun.OpenElevated(address, peer, mtu, ips)
 	if err != nil {
 		return err
 	}
 	d.SetPacketHandler(func(pkt []byte) {
 		_, _ = dev.WritePacket(pkt)
 	})
-	if _, err := d.Session(ctx); err != nil {
-		cleanup()
-		_ = dev.Close()
-		return err
-	}
-	if !d.TunOK() {
-		cleanup()
-		_ = dev.Close()
-		return errors.New("сервер не включил пакетный режим")
-	}
-	log.Printf("TUN %s %s", dev.Name(), cfg.Tun.Address)
+	log.Printf("TUN %s %s", dev.Name(), address)
 	go func() {
 		buf := make([]byte, 2048)
 		for {

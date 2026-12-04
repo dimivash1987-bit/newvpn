@@ -1,17 +1,15 @@
 {
-  "server": "vpn.example.com:443",
-  "sni": "vpn.example.com",
-  "password": "replace-with-long-random-secret",
-  "fingerprint": "safari",
-  "pin": "",
-  "ca_file": "",
-  "insecure": false,
-  "socks": "127.0.0.1:1080",
-  "http": "127.0.0.1:8080",
-  "tun": {
-    "enabled": false,
-    "address": "10.77.0.2/32",
-    "peer": "10.77.0.1",
-    "mtu": 1280
-  }
+  "current": 0,
+  "servers": [
+    {
+      "address": "vpn.example.com:443",
+      "password": "replace-with-long-random-secret",
+      "tun": false
+    },
+    {
+      "address": "backup.example.com:443",
+      "password": "replace-with-another-secret",
+      "tun": true
+    }
+  ]
 }
