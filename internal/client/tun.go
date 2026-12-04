@@ -45,6 +45,7 @@ func StartTUN(ctx context.Context, d *Dialer, cfg config.Client) (func(), error)
 		_, _ = dev.WritePacket(pkt)
 	})
 	log.Printf("TUN %s %s", dev.Name(), address)
+	d.emit(true, "Подключено к "+cfg.Server)
 	halt := make(chan struct{})
 	stopped := make(chan struct{})
 	go func() {
