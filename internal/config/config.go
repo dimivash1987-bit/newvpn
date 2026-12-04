@@ -50,8 +50,7 @@ type Client struct {
 	Tun         *ClientTun `json:"-"`
 }
 
-// ClientTun — полный туннель на macOS и Linux. На Windows выключен.
-// Адрес, сосед и MTU заполняет сервер после входа.
+// ClientTun — полный туннель. Адрес, сосед и MTU заполняет сервер после входа.
 type ClientTun struct {
 	Enabled bool   `json:"enabled"`
 	Address string `json:"address"`

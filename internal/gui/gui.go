@@ -42,12 +42,12 @@ type formUI struct {
 	th       *material.Theme
 	list     widget.List
 
-	server, pass                     widget.Editor
-	tunOn                            widget.Bool
-	picks                            []widget.Clickable
-	addBtn, delBtn                   widget.Clickable
-	saveBtn, connBtn, discBtn        widget.Clickable
-	installBtn                       widget.Clickable
+	server, pass              widget.Editor
+	tunOn                     widget.Bool
+	picks                     []widget.Clickable
+	addBtn, delBtn            widget.Clickable
+	saveBtn, connBtn, discBtn widget.Clickable
+	installBtn                widget.Clickable
 
 	mu        sync.Mutex
 	status    string
@@ -265,13 +265,12 @@ func (u *formUI) layout(gtx layout.Context) layout.Dimensions {
 		u.labeled("Адрес", &u.server),
 		u.labeled("Пароль", &u.pass),
 	)
+	rows = append(rows, func(gtx layout.Context) layout.Dimensions {
+		return material.CheckBox(u.th, &u.tunOn, "Режим TUN").Layout(gtx)
+	})
 	if runtime.GOOS == "windows" {
 		rows = append(rows, func(gtx layout.Context) layout.Dimensions {
-			return material.Body2(u.th, "На Windows полный TUN недоступен. Браузер можно направить на локальные SOCKS и HTTP.").Layout(gtx)
-		})
-	} else {
-		rows = append(rows, func(gtx layout.Context) layout.Dimensions {
-			return material.CheckBox(u.th, &u.tunOn, "Режим TUN").Layout(gtx)
+			return material.Body2(u.th, "Windows покажет запрос администратора и создаст интерфейс Wintun.").Layout(gtx)
 		})
 	}
 	if runtime.GOOS == "darwin" {
@@ -319,9 +318,7 @@ func (u *formUI) flush() {
 	ep := u.settings.CurrentEndpoint()
 	ep.Address = strings.TrimSpace(u.server.Text())
 	ep.Password = u.pass.Text()
-	if runtime.GOOS != "windows" {
-		ep.Tun = u.tunOn.Value
-	}
+	ep.Tun = u.tunOn.Value
 	u.settings.SetCurrent(ep)
 }
 
@@ -371,11 +368,6 @@ func (u *formUI) connect() {
 
 	u.flush()
 	cfg := u.settings.Active()
-	if runtime.GOOS == "windows" && cfg.Tun != nil {
-		t := *cfg.Tun
-		t.Enabled = false
-		cfg.Tun = &t
-	}
 	prepared, err := config.PrepareClient(cfg)
 	if err != nil {
 		u.setStatus(err.Error())
@@ -407,9 +399,10 @@ func (u *formUI) connect() {
 			u.invalidate()
 		})
 		u.mu.Lock()
+		cancel := u.cancel
+		u.cancel = nil
 		u.running = false
 		u.connected = false
-		u.cancel = nil
 		if err != nil {
 			u.status = err.Error()
 		} else {
@@ -417,6 +410,9 @@ func (u *formUI) connect() {
 		}
 		msg := u.status
 		u.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
 		updateTray(msg, 0)
 		u.invalidate()
 	}()
@@ -425,9 +421,15 @@ func (u *formUI) connect() {
 func (u *formUI) disconnect() {
 	u.mu.Lock()
 	cancel := u.cancel
+	if cancel != nil {
+		u.connected = false
+		u.status = "Отключение…"
+	}
 	u.mu.Unlock()
 	if cancel != nil {
 		cancel()
+		updateTray("Отключение…", 1)
+		u.invalidate()
 	}
 }
 

@@ -39,6 +39,11 @@ func newFramedDevice(name string, rw io.ReadWriteCloser, r *bufio.Reader) *Devic
 
 func (d *Device) Name() string { return d.name }
 
+// Raw сообщает, что дескриптор интерфейса принадлежит этому процессу.
+func (d *Device) Raw() bool {
+	return d != nil && !d.framed && d.f != nil
+}
+
 func (d *Device) Close() error {
 	if d == nil {
 		return nil

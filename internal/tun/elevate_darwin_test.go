@@ -4,8 +4,31 @@ package tun
 
 import (
 	"net"
+	"strings"
 	"testing"
 )
+
+func TestDelCmdStripsInterface(t *testing.T) {
+	got := delCmd([]string{"route", "add", "-net", "0.0.0.0", "-netmask", "128.0.0.0", "-interface", "utun5"})
+	want := "route delete -net 0.0.0.0 -netmask 128.0.0.0"
+	if strings.Join(got, " ") != want {
+		t.Fatalf("снятие маршрута: %q", strings.Join(got, " "))
+	}
+	host := delCmd([]string{"route", "add", "-host", "1.2.3.4", "10.0.0.1"})
+	if strings.Join(host, " ") != "route delete -host 1.2.3.4 10.0.0.1" {
+		t.Fatalf("маршрут до сервера: %q", strings.Join(host, " "))
+	}
+}
+
+func TestHasInet(t *testing.T) {
+	info := "\tinet 10.77.0.2 --> 10.77.0.1 netmask 0xffffffff\n"
+	if !hasInet(info, "10.77.0.2") {
+		t.Fatal("адрес интерфейса не найден")
+	}
+	if hasInet(info, "10.77.0.20") || hasInet("\tinet 10.77.0.20 --> 10.77.0.1\n", "10.77.0.2") {
+		t.Fatal("чужой адрес принят")
+	}
+}
 
 func TestAuthorizationAPIDoesNotPrompt(t *testing.T) {
 	if err := authProbe(); err != nil {

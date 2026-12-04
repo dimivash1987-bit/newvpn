@@ -113,16 +113,55 @@ func routeLists(ifname, gw string, serverIPs []string) (add, del [][]string) {
 
 func darwinGateway() (string, error) {
 	out, err := exec.Command("route", "-n", "get", "default").CombinedOutput()
+	if err == nil {
+		gw, iface, ok := parseRouteDefault(string(out))
+		if ok && gatewayUsable(gw, iface) {
+			return gw, nil
+		}
+	}
+	table, err2 := exec.Command("netstat", "-rn", "-f", "inet").CombinedOutput()
+	if err2 == nil {
+		if gw, ok := parseNetstatDefault(string(table)); ok {
+			return gw, nil
+		}
+	}
 	if err != nil {
 		return "", fmt.Errorf("route: %w: %s", err, out)
 	}
-	for _, line := range strings.Split(string(out), "\n") {
+	return "", errors.New("не найден маршрут по умолчанию")
+}
+
+func parseRouteDefault(out string) (gw, iface string, ok bool) {
+	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
-		if len(fields) >= 2 && fields[0] == "gateway:" {
-			return fields[1], nil
+		if len(fields) < 2 {
+			continue
+		}
+		switch fields[0] {
+		case "gateway:":
+			gw = fields[1]
+		case "interface:":
+			iface = fields[1]
 		}
 	}
-	return "", errors.New("не найден маршрут по умолчанию")
+	return gw, iface, gw != ""
+}
+
+func parseNetstatDefault(out string) (string, bool) {
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 4 || fields[0] != "default" {
+			continue
+		}
+		if gatewayUsable(fields[1], fields[3]) {
+			return fields[1], true
+		}
+	}
+	return "", false
+}
+
+func gatewayUsable(gw, iface string) bool {
+	return validIPv4(gw) && !strings.HasPrefix(iface, "utun")
 }
 
 func runAll(cmds [][]string, prompt string, rollback bool) error {

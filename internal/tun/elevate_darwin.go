@@ -61,11 +61,14 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 	"unsafe"
 )
 
@@ -75,6 +78,11 @@ var (
 	adminMu   sync.Mutex
 	adminAuth C.AuthorizationRef
 )
+
+// NeedsElevation сообщает, что TUN потребует запрос прав администратора.
+func NeedsElevation() bool {
+	return os.Geteuid() != 0
+}
 
 // Helper выполняет служебный запуск с правами администратора.
 func Helper(args []string) (int, bool) {
@@ -118,10 +126,6 @@ func OpenElevated(localCIDR, peer string, mtu int, serverIPs []net.IP) (*Device,
 	if os.Geteuid() == 0 {
 		return openAsRoot(local, peerIP, mtu, ips)
 	}
-	gw, err := darwinGateway()
-	if err != nil {
-		return nil, nil, err
-	}
 	dir, err := os.MkdirTemp("", "newvpn-tun")
 	if err != nil {
 		return nil, nil, err
@@ -141,7 +145,7 @@ func OpenElevated(localCIDR, peer string, mtu int, serverIPs []net.IP) (*Device,
 		_ = ln.Close()
 		return nil, nil, err
 	}
-	args := []string{"-tun-up", sockPath, local, peerIP, strconv.Itoa(mtu), gw}
+	args := []string{"-tun-up", sockPath, local, peerIP, strconv.Itoa(mtu)}
 	args = append(args, ips...)
 	// Помощник остаётся живым и сам читает utun. Дескриптор интерфейса нельзя
 	// отдать обычному процессу: macOS создаёт его только у администратора.
@@ -189,7 +193,15 @@ func OpenElevated(localCIDR, peer string, mtu int, serverIPs []net.IP) (*Device,
 	}
 	_ = ln.Close()
 	dev := newFramedDevice(name, conn, br)
-	return dev, func() { _ = dev.Close() }, nil
+	return dev, func() {
+		// Закрытие сокета будит помощника. Пока он не выйдет, utun и маршруты
+		// ещё его: новое подключение получило бы тот же адрес и тихий туннель.
+		_ = dev.Close()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+		}
+	}, nil
 }
 
 func adminFailure(out string, err error) error {
@@ -206,6 +218,8 @@ func adminFailure(out string, err error) error {
 }
 
 func openAsRoot(local, peer string, mtu int, ips []string) (*Device, func(), error) {
+	releaseClientRoutes(ips)
+	releaseTunnelAddress(local, peer)
 	gw, err := darwinGateway()
 	if err != nil {
 		return nil, nil, err
@@ -239,19 +253,27 @@ func helperUp(args []string) int {
 	if os.Geteuid() != 0 {
 		return fail("нужны права администратора")
 	}
-	if len(args) < 5 {
+	if len(args) < 4 {
 		return fail("не хватает аргументов")
 	}
-	sock, local, peer, mtuStr, gw := args[0], args[1], args[2], args[3], args[4]
-	servers := args[5:]
+	sock, local, peer, mtuStr := args[0], args[1], args[2], args[3]
+	servers := args[4:]
 	mtu, err := strconv.Atoi(mtuStr)
-	if err != nil || mtu < 576 || mtu > 65535 || !filepath.IsAbs(sock) || !validIPv4(local) || !validIPv4(peer) || !validIPv4(gw) {
+	if err != nil || mtu < 576 || mtu > 65535 || !filepath.IsAbs(sock) || !validIPv4(local) || !validIPv4(peer) {
 		return fail("некорректные параметры TUN")
 	}
 	for _, ip := range servers {
 		if !validIPv4(ip) {
 			return fail("некорректный адрес сервера")
 		}
+	}
+	// Шлюз читаем после снятия старых маршрутов. Иначе route get default
+	// может вернуть сам utun, и трафик до сервера завернётся в туннель.
+	releaseClientRoutes(servers)
+	releaseTunnelAddress(local, peer)
+	gw, err := darwinGateway()
+	if err != nil {
+		return fail(err.Error())
 	}
 	dev, err := Open("")
 	if err != nil {
@@ -297,26 +319,31 @@ func helperUp(args []string) int {
 }
 
 func bridgeTun(dev *Device, conn net.Conn, onStop func()) {
-	done := make(chan struct{}, 2)
+	const tick = 200 * time.Millisecond
+	var stopping atomic.Bool
+	utunDone := make(chan struct{})
+	sockDone := make(chan struct{})
 	go func() {
-		buf := make([]byte, 2048)
-		for {
-			n, err := dev.ReadPacket(buf)
+		defer close(utunDone)
+		buf := make([]byte, 64*1024)
+		for !stopping.Load() {
+			n, err := dev.PollPacket(buf, tick)
 			if n > 0 {
 				if _, werr := writePacketFrame(conn, buf[:n]); werr != nil {
 					break
 				}
 			}
-			if err != nil {
+			if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
 				break
 			}
 		}
-		done <- struct{}{}
+		stopping.Store(true)
 	}()
 	go func() {
+		defer close(sockDone)
 		r := bufio.NewReader(conn)
 		for {
-			pkt := make([]byte, 2048)
+			pkt := make([]byte, 64*1024)
 			n, err := readPacketFrame(r, pkt)
 			if err != nil {
 				break
@@ -325,15 +352,72 @@ func bridgeTun(dev *Device, conn net.Conn, onStop func()) {
 				break
 			}
 		}
-		done <- struct{}{}
+		stopping.Store(true)
 	}()
-	<-done
+	select {
+	case <-sockDone:
+		stopping.Store(true)
+		select {
+		case <-utunDone:
+		case <-time.After(time.Second):
+		}
+	case <-utunDone:
+		stopping.Store(true)
+		_ = conn.Close()
+		<-sockDone
+	}
 	if onStop != nil {
 		onStop()
 	}
 	_ = conn.Close()
 	_ = dev.Close()
-	<-done
+}
+
+func releaseClientRoutes(serverIPs []string) {
+	for _, ip := range serverIPs {
+		_ = run("route", "delete", "-host", ip)
+	}
+	_ = run("route", "delete", "-net", "0.0.0.0", "-netmask", "128.0.0.0")
+	_ = run("route", "delete", "-net", "128.0.0.0", "-netmask", "128.0.0.0")
+}
+
+func releaseTunnelAddress(local, peer string) {
+	out, err := exec.Command("ifconfig", "-l").Output()
+	if err != nil {
+		return
+	}
+	for _, name := range strings.Fields(string(out)) {
+		if !utunName.MatchString(name) {
+			continue
+		}
+		info, err := exec.Command("ifconfig", name).Output()
+		if err != nil || !hasInet(string(info), local) {
+			continue
+		}
+		_ = run("ifconfig", name, "inet", local, "delete")
+		_ = run("ifconfig", name, "down")
+	}
+	if peer != "" {
+		_ = run("route", "delete", "-host", peer)
+	}
+}
+
+func hasInet(info, local string) bool {
+	needle := "inet " + local
+	i := strings.Index(info, needle)
+	if i < 0 {
+		return false
+	}
+	end := i + len(needle)
+	if end >= len(info) {
+		return true
+	}
+	switch info[end] {
+	case ' ', '\n', '\t', '\r':
+		return true
+	default:
+		return false
+	}
 }
 
 func helperDown(args []string) int {
@@ -366,10 +450,17 @@ func runRoute(cmd []string) error {
 }
 
 func delCmd(add []string) []string {
-	if len(add) >= 2 && add[0] == "route" && add[1] == "add" {
-		return append([]string{"route", "delete"}, add[2:]...)
+	if len(add) < 2 || add[0] != "route" || add[1] != "add" {
+		return nil
 	}
-	return nil
+	spec := append([]string(nil), add[2:]...)
+	for i := 0; i+1 < len(spec); i++ {
+		if spec[i] == "-interface" {
+			spec = append(spec[:i], spec[i+2:]...)
+			break
+		}
+	}
+	return append([]string{"route", "delete"}, spec...)
 }
 
 func fail(msg string) int {
@@ -377,19 +468,24 @@ func fail(msg string) int {
 	return 1
 }
 
-func validIPv4(s string) bool {
-	ip := net.ParseIP(s)
-	return ip != nil && ip.To4() != nil
-}
-
 func execAsAdmin(path string, args []string) (string, error) {
 	adminMu.Lock()
-	defer adminMu.Unlock()
+	pipe, err := startAdmin(path, args)
+	adminMu.Unlock()
+	if err != nil {
+		return "", err
+	}
+	// Дальше только ждём завершения помощника. Замок здесь нельзя держать:
+	// иначе следующее подключение не сможет запросить права, пока старый utun жив.
+	return readPipe(pipe), nil
+}
+
+func startAdmin(path string, args []string) (*C.FILE, error) {
 	if adminAuth == nil {
 		var auth C.AuthorizationRef
 		st := C.AuthorizationCreate(nil, nil, C.kAuthorizationFlagDefaults, &auth)
 		if st != 0 || auth == nil {
-			return "", authStatus(st)
+			return nil, authStatus(st)
 		}
 		adminAuth = auth
 	}
@@ -409,9 +505,9 @@ func execAsAdmin(path string, args []string) (string, error) {
 	var pipe *C.FILE
 	st := C.newvpnExecAdminMain(adminAuth, cpath, (**C.char)(unsafe.Pointer(&cargs[0])), &pipe)
 	if st != 0 {
-		return "", authStatus(st)
+		return nil, authStatus(st)
 	}
-	return readPipe(pipe), nil
+	return pipe, nil
 }
 
 func authStatus(st C.OSStatus) error {

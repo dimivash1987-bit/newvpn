@@ -4,8 +4,10 @@ package tun
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -54,4 +56,54 @@ func Open(name string) (*Device, error) {
 		last = fmt.Errorf("свободный utun не найден")
 	}
 	return nil, last
+}
+
+// PollPacket ждёт пакет не дольше timeout. Так остановка не зависает в чтении utun:
+// закрытие дескриптора из другого потока на macOS часто не будит Read.
+func (d *Device) PollPacket(buf []byte, timeout time.Duration) (int, error) {
+	if d == nil {
+		return 0, io.EOF
+	}
+	if d.framed || d.f == nil {
+		return d.ReadPacket(buf)
+	}
+	fd := int(d.f.Fd())
+	ms := int(timeout / time.Millisecond)
+	if ms < 1 {
+		ms = 1
+	}
+	pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	for {
+		n, err := unix.Poll(pfd, ms)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		if n == 0 {
+			return 0, os.ErrDeadlineExceeded
+		}
+		if pfd[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 && pfd[0].Revents&unix.POLLIN == 0 {
+			return 0, io.EOF
+		}
+		break
+	}
+	if !d.hdr {
+		return unix.Read(fd, buf)
+	}
+	tmp := make([]byte, len(buf)+4)
+	n, err := unix.Read(fd, tmp)
+	if n < 4 {
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.ErrUnexpectedEOF
+	}
+	n -= 4
+	if n > len(buf) {
+		n = len(buf)
+	}
+	copy(buf, tmp[4:4+n])
+	return n, err
 }

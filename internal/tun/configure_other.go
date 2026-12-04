@@ -1,4 +1,4 @@
-//go:build !linux && !darwin
+//go:build !linux && !darwin && !windows
 
 package tun
 
@@ -16,13 +16,13 @@ func EnableNAT(string, string) (func(), error) {
 }
 
 func SetupClient(string, string, string, int, []net.IP) (func(), error) {
-	return nil, errors.New("полный TUN доступен на macOS и Linux; на Windows используйте локальный SOCKS или HTTP-прокси")
+	return nil, errors.New("полный TUN доступен на macOS, Windows и Linux")
 }
 
 func ConfigureClient(string, string, string, int) error {
-	return errors.New("полный TUN доступен на macOS и Linux; на Windows используйте локальный SOCKS или HTTP-прокси")
+	return errors.New("полный TUN доступен на macOS, Windows и Linux")
 }
 
 func InstallClientRoutes(string, []net.IP) (func(), error) {
-	return nil, errors.New("полный TUN доступен на macOS и Linux; на Windows используйте локальный SOCKS или HTTP-прокси")
+	return nil, errors.New("полный TUN доступен на macOS, Windows и Linux")
 }

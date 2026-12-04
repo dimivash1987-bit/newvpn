@@ -8,6 +8,9 @@ import (
 	"os"
 )
 
+// NeedsElevation на Linux ложно: отдельного запроса нет, клиент запускают через sudo.
+func NeedsElevation() bool { return false }
+
 // OpenElevated создаёт TUN и назначает маршруты. На Linux для этого нужен root.
 func OpenElevated(localCIDR, peer string, mtu int, serverIPs []net.IP) (*Device, func(), error) {
 	dev, err := Open("")
@@ -25,7 +28,7 @@ func OpenElevated(localCIDR, peer string, mtu int, serverIPs []net.IP) (*Device,
 // Helper на Linux не используется: клиент запускают через sudo.
 func Helper(args []string) (int, bool) {
 	if len(args) > 0 && (args[0] == "-tun-up" || args[0] == "-tun-down") {
-		fmt.Fprintln(os.Stderr, "запрос прав для TUN есть только на macOS")
+		fmt.Fprintln(os.Stderr, "запрос прав для TUN есть на macOS и Windows")
 		return 1, true
 	}
 	return 0, false

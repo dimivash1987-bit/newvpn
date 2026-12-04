@@ -16,6 +16,8 @@ func Run(ctx context.Context, cfg config.Client, status StatusFunc) error {
 	if err != nil {
 		return err
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	d, err := New(cfg)
 	if err != nil {
 		return err
@@ -24,8 +26,12 @@ func Run(ctx context.Context, cfg config.Client, status StatusFunc) error {
 	d.SetStatusFunc(status)
 	tunOn := cfg.Tun != nil && cfg.Tun.Enabled
 	if tunOn {
-		if err := StartTUN(ctx, d, cfg); err != nil {
+		stopTun, err := StartTUN(ctx, d, cfg)
+		if err != nil {
 			return err
+		}
+		if stopTun != nil {
+			defer stopTun()
 		}
 	} else if _, err := d.Session(ctx); err != nil {
 		return err
